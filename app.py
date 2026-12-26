@@ -1,0 +1,1483 @@
+"""
+Sri Keerthana High School — Fee Billing & Management Software
+Backend Server (Python 3 stdlib ThreadingHTTPServer + SQLite + openpyxl + reportlab)
+"""
+
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sys
+import traceback
+from datetime import datetime, timedelta
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+sys.path.insert(0, BASE_DIR)
+import db
+import excel_backup
+import pdf_receipt
+
+SESSION_TTL_HOURS = 18
+COOKIE_NAME = "sk_session"
+
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+
+
+def _safe_float(val, default=0.0) -> float:
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _next_academic_year(current: str) -> str:
+    m = re.match(r"^(\d{4})-(\d{2}|\d{4})$", (current or "").strip())
+    if not m:
+        y = datetime.now().year
+        return f"{y+1}-{str(y+2)[-2:]}"
+    y1 = int(m.group(1))
+    part2 = m.group(2)
+    if len(part2) == 2:
+        return f"{y1+1}-{str(y1+2)[-2:]}"
+    return f"{y1+1}-{int(part2)+1}"
+
+
+def _trigger_backup():
+    try:
+        return excel_backup.generate_excel_backup(save_daily=True)
+    except Exception as e:
+        print(f"[Backup Warning] {e}", file=sys.stderr)
+        return None
+
+
+def _ensure_receipt_pdf(conn, receipt_no: str) -> tuple[str | None, dict | None, dict | None]:
+    pay = conn.execute("SELECT * FROM payments WHERE receipt_no = ?", (receipt_no,)).fetchone()
+    if not pay:
+        return None, None, None
+    pay_d = dict(pay)
+    stu = conn.execute(
+        """
+        SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+        FROM students s
+        JOIN classes c ON c.id = s.class_id
+        LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+        WHERE s.id = ?
+        """,
+        (pay_d["student_id"],),
+    ).fetchone()
+    ledger = db.compute_student_ledger_row(conn, stu, pay_d["academic_year"]) if stu else {
+        "tuition_fee_annual": 0, "transport_fee_annual": 0,
+        "total_paid": pay_d["amount_paid"], "remaining_balance": 0,
+    }
+    settings = db.get_all_settings(conn)
+    path = pdf_receipt.generate_dual_receipt_pdf(pay_d, ledger, settings)
+    with db._db_lock:
+        conn.execute("UPDATE payments SET pdf_path=? WHERE id=?", (path, pay_d["id"]))
+        conn.commit()
+    return path, pay_d, ledger
+
+
+def _seed_missing_receipt_pdfs():
+    conn = db.get_conn()
+    try:
+        rows = conn.execute("SELECT receipt_no, pdf_path FROM payments").fetchall()
+        for r in rows:
+            if not r["pdf_path"] or not os.path.exists(r["pdf_path"]):
+                try:
+                    _ensure_receipt_pdf(conn, r["receipt_no"])
+                except Exception as e:
+                    print(f"[PDF Seed Warning] {r['receipt_no']}: {e}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+class AppHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {format % args}\n")
+
+    # ------------------------------------------------------------------
+    # Response helpers
+    # ------------------------------------------------------------------
+    def _send_json(self, data, status=200, extra_headers=None):
+        body = _json_bytes(data)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error(self, message, status=400):
+        self._send_json({"error": message}, status=status)
+
+    def _send_file(self, path: str, content_type: str | None = None, download_name: str | None = None, cache: bool = False):
+        if not os.path.isfile(path):
+            self._send_error("File not found", 404)
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        if not content_type:
+            content_type, _ = mimetypes.guess_type(path)
+            content_type = content_type or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        if self._cached_body is not None:
+            return json.loads(self._cached_body.decode("utf-8")) if self._cached_body else {}
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            self._cached_body = b""
+            return {}
+        raw = self.rfile.read(length)
+        self._cached_body = raw
+        return json.loads(raw.decode("utf-8"))
+
+    def _drain_body(self):
+        """Ensure HTTP/1.1 keep-alive connections never leave unread body bytes."""
+        if getattr(self, "_cached_body", None) is not None:
+            return
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > 0:
+            self._cached_body = self.rfile.read(length)
+        else:
+            self._cached_body = b""
+
+    # ------------------------------------------------------------------
+    # Auth helpers
+    # ------------------------------------------------------------------
+    def _extract_token(self) -> str | None:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            return auth[7:].strip()
+        cookie_header = self.headers.get("Cookie", "")
+        if cookie_header:
+            jar = cookies.SimpleCookie()
+            try:
+                jar.load(cookie_header)
+                if COOKIE_NAME in jar:
+                    return jar[COOKIE_NAME].value
+            except Exception:
+                pass
+        return None
+
+    def _get_current_user(self, conn) -> dict | None:
+        token = self._extract_token()
+        if not token:
+            return None
+        row = conn.execute(
+            """
+            SELECT u.id, u.username, u.display_name, u.role, u.active, s.expires_at, s.token
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+        if not row or not row["active"]:
+            return None
+        if row["expires_at"] < db.now_iso():
+            conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+            conn.commit()
+            return None
+        return dict(row)
+
+    def _require_auth(self, conn, roles=None) -> dict | None:
+        user = self._get_current_user(conn)
+        if not user:
+            self._send_error("Please login to continue.", 401)
+            return None
+        if roles and user["role"] not in roles:
+            self._send_error("Access denied: you do not have permission for this screen.", 403)
+            return None
+        return user
+
+    # ------------------------------------------------------------------
+    # Routing dispatchers
+    # ------------------------------------------------------------------
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    def _dispatch(self, method: str):
+        self._cached_body = None
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            self._drain_body()
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+        if not path.startswith("/api/"):
+            self._serve_static(path)
+            return
+
+        conn = db.get_conn()
+        try:
+            self._route_api(method, path, query, conn)
+        except json.JSONDecodeError:
+            self._send_error("Invalid JSON payload.", 400)
+        except ValueError as e:
+            self._send_error(str(e), 400)
+        except Exception as e:
+            traceback.print_exc()
+            self._send_error(f"Server error: {str(e)}", 500)
+        finally:
+            conn.close()
+
+    def _serve_static(self, path: str):
+        if path in ("/", "/login", "/admin", "/editor", "/accountant"):
+            self._send_file(os.path.join(STATIC_DIR, "index.html"), "text/html; charset=utf-8")
+            return
+        rel = unquote(path).lstrip("/")
+        full = os.path.normpath(os.path.join(STATIC_DIR, rel))
+        if not full.startswith(STATIC_DIR) or not os.path.isfile(full):
+            self._send_file(os.path.join(STATIC_DIR, "index.html"), "text/html; charset=utf-8")
+            return
+        is_asset = rel.startswith("assets/")
+        self._send_file(full, cache=is_asset)
+
+    # ------------------------------------------------------------------
+    # API Routes
+    # ------------------------------------------------------------------
+    def _route_api(self, method: str, path: str, query: dict, conn):
+        # ---------- Public ----------
+        if method == "GET" and path == "/api/public/school":
+            s = db.get_all_settings(conn)
+            self._send_json({
+                "school_name": s.get("school_name", "Sri Keerthana High School"),
+                "school_subtitle": s.get("school_subtitle", "English Medium • Knowledge Is Power"),
+                "academic_year": s.get("academic_year", "2026-27"),
+            })
+            return
+
+        # ---------- Auth ----------
+        if method == "POST" and path == "/api/auth/login":
+            body = self._read_json()
+            username = (body.get("username") or "").strip()
+            password = body.get("password") or ""
+            if not username or not password:
+                self._send_error("Please enter both username and password.", 400)
+                return
+            user = conn.execute(
+                "SELECT * FROM users WHERE username = ? AND active = 1", (username,)
+            ).fetchone()
+            if not user or not db.verify_password(password, user["password_hash"]):
+                self._send_error("Invalid username or password. Please try again.", 401)
+                return
+            token = secrets.token_urlsafe(32)
+            created = db.now_iso()
+            expires = (datetime.now() + timedelta(hours=SESSION_TTL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+            with db._db_lock:
+                conn.execute(
+                    "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)",
+                    (token, user["id"], created, expires),
+                )
+                conn.commit()
+            cookie_val = f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_HOURS*3600}"
+            settings = db.get_all_settings(conn)
+            self._send_json(
+                {
+                    "token": token,
+                    "user": {
+                        "id": user["id"],
+                        "username": user["username"],
+                        "display_name": user["display_name"],
+                        "role": user["role"],
+                    },
+                    "settings": settings,
+                },
+                extra_headers=[("Set-Cookie", cookie_val)],
+            )
+            return
+
+        if method == "POST" and path == "/api/auth/logout":
+            token = self._extract_token()
+            if token:
+                with db._db_lock:
+                    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+                    conn.commit()
+            clear_cookie = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            self._send_json({"ok": True}, extra_headers=[("Set-Cookie", clear_cookie)])
+            return
+
+        if method == "GET" and path == "/api/auth/me":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            settings = db.get_all_settings(conn)
+            self._send_json({
+                "user": {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "display_name": user["display_name"],
+                    "role": user["role"],
+                },
+                "settings": settings,
+                "backup_exists": os.path.isfile(excel_backup.LATEST_BACKUP_PATH),
+                "last_backup_at": settings.get("last_backup_at", ""),
+            })
+            return
+
+        # ---------- Classes ----------
+        if method == "GET" and path == "/api/classes":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            rows = conn.execute(
+                """
+                SELECT c.*,
+                    (SELECT COUNT(*) FROM students s WHERE s.class_id = c.id AND s.status='Active') AS student_count
+                FROM classes c ORDER BY c.sort_order ASC
+                """
+            ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        m = re.match(r"^/api/classes/(\d+)$", path)
+        if method == "PUT" and m:
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            cid = int(m.group(1))
+            body = self._read_json()
+            fee = _safe_float(body.get("tuition_fee"), -1)
+            if fee < 0:
+                self._send_error("Tuition fee cannot be negative.", 400)
+                return
+            cls = conn.execute("SELECT * FROM classes WHERE id=?", (cid,)).fetchone()
+            if not cls:
+                self._send_error("Class not found.", 404)
+                return
+            old_fee = float(cls["tuition_fee"])
+            with db._db_lock:
+                conn.execute("UPDATE classes SET tuition_fee=? WHERE id=?", (fee, cid))
+                conn.execute(
+                    "UPDATE students SET tuition_fee_annual=?, updated_at=? WHERE class_id=? AND status='Active'",
+                    (fee, db.now_iso(), cid),
+                )
+                db.log_audit(
+                    conn, "UPDATE_CLASS_FEE", "class", cid, cls["name"],
+                    {"tuition_fee": old_fee}, {"tuition_fee": fee},
+                    body.get("reason") or "Annual tuition fee update", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "id": cid, "tuition_fee": fee})
+            return
+
+        # ---------- Bus Routes ----------
+        if method == "GET" and path == "/api/routes":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            include_inactive = query.get("all") == "1"
+            sql = """
+                SELECT b.*,
+                    (SELECT COUNT(*) FROM students s WHERE s.bus_route_id = b.id AND s.status='Active') AS student_count
+                FROM bus_routes b
+            """
+            if not include_inactive:
+                sql += " WHERE b.active = 1"
+            sql += " ORDER BY b.route_name ASC"
+            self._send_json([dict(r) for r in conn.execute(sql).fetchall()])
+            return
+
+        if method == "POST" and path == "/api/routes":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            rname = (body.get("route_name") or "").strip()
+            fee = _safe_float(body.get("annual_fee"), -1)
+            if not rname:
+                self._send_error("Route Name is required.", 400)
+                return
+            if fee < 0:
+                self._send_error("Annual Route Fee cannot be negative.", 400)
+                return
+            dup = conn.execute("SELECT id, active FROM bus_routes WHERE route_name=?", (rname,)).fetchone()
+            with db._db_lock:
+                if dup and dup["active"] == 0:
+                    conn.execute("UPDATE bus_routes SET annual_fee=?, active=1 WHERE id=?", (fee, dup["id"]))
+                    rid = dup["id"]
+                elif dup:
+                    self._send_error(f"Route '{rname}' already exists.", 409)
+                    return
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO bus_routes (route_name, annual_fee, active, created_at) VALUES (?,?,1,?)",
+                        (rname, fee, db.now_iso()),
+                    )
+                    rid = cur.lastrowid
+                db.log_audit(conn, "ADD_ROUTE", "bus_route", rid, rname, None, {"route_name": rname, "annual_fee": fee}, "", user)
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "id": rid}, 201)
+            return
+
+        m = re.match(r"^/api/routes/(\d+)$", path)
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rid = int(m.group(1))
+            body = self._read_json()
+            rname = (body.get("route_name") or "").strip()
+            fee = _safe_float(body.get("annual_fee"), -1)
+            if not rname:
+                self._send_error("Route Name is required.", 400)
+                return
+            if fee < 0:
+                self._send_error("Annual Route Fee cannot be negative.", 400)
+                return
+            existing = conn.execute("SELECT * FROM bus_routes WHERE id=?", (rid,)).fetchone()
+            if not existing:
+                self._send_error("Route not found.", 404)
+                return
+            dup = conn.execute("SELECT id FROM bus_routes WHERE route_name=? AND id!=?", (rname, rid)).fetchone()
+            if dup:
+                self._send_error(f"Another route named '{rname}' already exists.", 409)
+                return
+            with db._db_lock:
+                conn.execute("UPDATE bus_routes SET route_name=?, annual_fee=? WHERE id=?", (rname, fee, rid))
+                conn.execute(
+                    "UPDATE students SET transport_fee_annual=?, updated_at=? WHERE bus_route_id=? AND status='Active'",
+                    (fee, db.now_iso(), rid),
+                )
+                db.log_audit(
+                    conn, "UPDATE_ROUTE", "bus_route", rid, rname,
+                    {"route_name": existing["route_name"], "annual_fee": existing["annual_fee"]},
+                    {"route_name": rname, "annual_fee": fee}, "", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True})
+            return
+
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rid = int(m.group(1))
+            existing = conn.execute("SELECT * FROM bus_routes WHERE id=?", (rid,)).fetchone()
+            if not existing:
+                self._send_error("Route not found.", 404)
+                return
+            with db._db_lock:
+                conn.execute("UPDATE bus_routes SET active=0 WHERE id=?", (rid,))
+                affected = conn.execute(
+                    "UPDATE students SET bus_route_id=NULL, transport_fee_annual=0, updated_at=? WHERE bus_route_id=? AND status='Active'",
+                    (db.now_iso(), rid),
+                ).rowcount
+                db.log_audit(
+                    conn, "DELETE_ROUTE", "bus_route", rid, existing["route_name"],
+                    {"route_name": existing["route_name"], "annual_fee": existing["annual_fee"]},
+                    {"active": 0, "cleared_active_students": affected}, "", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "cleared_students": affected})
+            return
+
+        # ---------- Students ----------
+        if method == "GET" and path == "/api/students/check-code":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            code = (query.get("code") or "").strip()
+            exclude_id = query.get("exclude_id")
+            if not code:
+                self._send_json({"exists": False})
+                return
+            sql = "SELECT id, student_name, status FROM students WHERE unique_code = ?"
+            params = [code]
+            if exclude_id and exclude_id.isdigit():
+                sql += " AND id != ?"
+                params.append(int(exclude_id))
+            row = conn.execute(sql, params).fetchone()
+            if row:
+                self._send_json({"exists": True, "student_name": row["student_name"], "status": row["status"]})
+            else:
+                self._send_json({"exists": False})
+            return
+
+        if method == "GET" and path == "/api/students/lookup":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            code = (query.get("code") or "").strip()
+            if not code:
+                self._send_error("Please enter a Unique Student Code.", 400)
+                return
+            row = conn.execute(
+                """
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+                       b.route_name AS bus_route_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                WHERE s.unique_code = ?
+                """,
+                (code,),
+            ).fetchone()
+            if not row:
+                self._send_error(f"No student found with Unique Code '{code}'.", 404)
+                return
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            ledger = db.compute_student_ledger_row(conn, row, year)
+            payments = [
+                dict(p) for p in conn.execute(
+                    "SELECT * FROM payments WHERE student_id=? ORDER BY id DESC", (row["id"],)
+                ).fetchall()
+            ]
+            history = [
+                dict(h) for h in conn.execute(
+                    "SELECT * FROM student_history WHERE student_id=? ORDER BY id DESC", (row["id"],)
+                ).fetchall()
+            ]
+            self._send_json({"student": ledger, "payments": payments, "history": history, "academic_year": year})
+            return
+
+        if method == "GET" and path == "/api/students":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            status_filter = query.get("status", "Active")
+            students = db.fetch_students_with_ledger(conn, status_filter)
+            cid = query.get("class_id")
+            rid = query.get("route_id")
+            fee_status = query.get("fee_status")
+            q = (query.get("q") or "").strip().lower()
+
+            if cid and cid.isdigit():
+                cid_i = int(cid)
+                students = [s for s in students if s["class_id"] == cid_i]
+            if rid == "none":
+                students = [s for s in students if not s["bus_route_id"]]
+            elif rid and rid.isdigit():
+                rid_i = int(rid)
+                students = [s for s in students if s["bus_route_id"] == rid_i]
+            if fee_status == "unpaid_all":
+                students = [s for s in students if s["remaining_balance"] > 0.009]
+            elif fee_status in ("Paid", "Partial", "Pending"):
+                students = [s for s in students if s["fee_status"] == fee_status]
+            if q:
+                students = [
+                    s for s in students
+                    if q in (s["unique_code"] or "").lower()
+                    or q in (s["student_name"] or "").lower()
+                    or q in (s["parent_name"] or "").lower()
+                    or q in (s["phone"] or "").lower()
+                    or q in (s["class_name"] or "").lower()
+                ]
+            self._send_json(students)
+            return
+
+        if method == "POST" and path == "/api/students":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            code = (body.get("unique_code") or "").strip().upper()
+            sname = (body.get("student_name") or "").strip()
+            pname = (body.get("parent_name") or "").strip()
+            class_id = body.get("class_id")
+            phone = (body.get("phone") or "").strip()
+            route_id = body.get("bus_route_id")
+
+            if not code or not sname or not pname or not class_id or not phone:
+                self._send_error("Unique Code, Student Name, Parent Name, Class, and Phone Number are required.", 400)
+                return
+            dup = conn.execute("SELECT id, student_name, status FROM students WHERE unique_code=?", (code,)).fetchone()
+            if dup:
+                self._send_error(
+                    f"Duplicate Unique Code! '{code}' is already assigned to {dup['student_name']} ({dup['status']}).",
+                    409,
+                )
+                return
+            cls = conn.execute("SELECT * FROM classes WHERE id=?", (int(class_id),)).fetchone()
+            if not cls:
+                self._send_error("Selected class is invalid.", 400)
+                return
+            rid_val = None
+            route_fee = 0.0
+            route_name = "None"
+            if route_id not in (None, "", "none", 0, "0"):
+                rt = conn.execute("SELECT * FROM bus_routes WHERE id=? AND active=1", (int(route_id),)).fetchone()
+                if not rt:
+                    self._send_error("Selected bus route is invalid.", 400)
+                    return
+                rid_val = rt["id"]
+                route_fee = float(rt["annual_fee"])
+                route_name = rt["route_name"]
+
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            ts = db.now_iso()
+            with db._db_lock:
+                cur = conn.execute(
+                    """
+                    INSERT INTO students
+                    (unique_code, student_name, parent_name, class_id, phone, bus_route_id, status,
+                     academic_year, tuition_fee_annual, transport_fee_annual, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,'Active',?,?,?,?,?)
+                    """,
+                    (code, sname, pname, cls["id"], phone, rid_val, year, float(cls["tuition_fee"]), route_fee, ts, ts),
+                )
+                sid = cur.lastrowid
+                db.log_audit(
+                    conn, "ADD_STUDENT", "student", sid, code, None,
+                    {"unique_code": code, "student_name": sname, "class": cls["name"], "route": route_name},
+                    "", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "id": sid, "unique_code": code}, 201)
+            return
+
+        m = re.match(r"^/api/students/(\d+)$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            sid = int(m.group(1))
+            row = conn.execute(
+                """
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                WHERE s.id=?
+                """,
+                (sid,),
+            ).fetchone()
+            if not row:
+                self._send_error("Student not found.", 404)
+                return
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            ledger = db.compute_student_ledger_row(conn, row, year)
+            payments = [dict(p) for p in conn.execute("SELECT * FROM payments WHERE student_id=? ORDER BY id DESC", (sid,)).fetchall()]
+            history = [dict(h) for h in conn.execute("SELECT * FROM student_history WHERE student_id=? ORDER BY id DESC", (sid,)).fetchall()]
+            self._send_json({"student": ledger, "payments": payments, "history": history})
+            return
+
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            sid = int(m.group(1))
+            existing = conn.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
+            if not existing:
+                self._send_error("Student not found.", 404)
+                return
+            body = self._read_json()
+            code = (body.get("unique_code") or existing["unique_code"]).strip().upper()
+            sname = (body.get("student_name") or existing["student_name"]).strip()
+            pname = (body.get("parent_name") or existing["parent_name"]).strip()
+            class_id = int(body.get("class_id") or existing["class_id"])
+            phone = (body.get("phone") or existing["phone"]).strip()
+            route_id = body.get("bus_route_id", existing["bus_route_id"])
+
+            if not code or not sname or not pname or not phone:
+                self._send_error("All required student fields must be filled.", 400)
+                return
+            dup = conn.execute(
+                "SELECT id, student_name FROM students WHERE unique_code=? AND id!=?", (code, sid)
+            ).fetchone()
+            if dup:
+                self._send_error(f"Duplicate Unique Code! '{code}' is already used by {dup['student_name']}.", 409)
+                return
+            cls = conn.execute("SELECT * FROM classes WHERE id=?", (class_id,)).fetchone()
+            if not cls:
+                self._send_error("Selected class is invalid.", 400)
+                return
+            rid_val = None
+            route_fee = 0.0
+            if route_id not in (None, "", "none", 0, "0"):
+                rt = conn.execute("SELECT * FROM bus_routes WHERE id=?", (int(route_id),)).fetchone()
+                if rt and rt["active"] == 1:
+                    rid_val = rt["id"]
+                    route_fee = float(rt["annual_fee"])
+                elif rt and rid_val == existing["bus_route_id"]:
+                    rid_val = rt["id"]
+                    route_fee = float(rt["annual_fee"])
+
+            with db._db_lock:
+                conn.execute(
+                    """
+                    UPDATE students
+                    SET unique_code=?, student_name=?, parent_name=?, class_id=?, phone=?,
+                        bus_route_id=?, tuition_fee_annual=?, transport_fee_annual=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (code, sname, pname, class_id, phone, rid_val, float(cls["tuition_fee"]), route_fee, db.now_iso(), sid),
+                )
+                db.log_audit(
+                    conn, "UPDATE_STUDENT", "student", sid, code,
+                    {"unique_code": existing["unique_code"], "student_name": existing["student_name"], "phone": existing["phone"]},
+                    {"unique_code": code, "student_name": sname, "class": cls["name"], "phone": phone},
+                    "", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True})
+            return
+
+        m = re.match(r"^/api/students/(\d+)/remove$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            sid = int(m.group(1))
+            body = self._read_json()
+            existing = conn.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
+            if not existing:
+                self._send_error("Student not found.", 404)
+                return
+            ts = db.now_iso()
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE students SET status='Removed', removed_at=?, updated_at=? WHERE id=?",
+                    (ts, ts, sid),
+                )
+                db.log_audit(
+                    conn, "REMOVE_STUDENT", "student", sid, existing["unique_code"],
+                    {"status": existing["status"]}, {"status": "Removed"},
+                    body.get("reason") or "Archived by staff", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True})
+            return
+
+        m = re.match(r"^/api/students/(\d+)/restore$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            sid = int(m.group(1))
+            existing = conn.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
+            if not existing:
+                self._send_error("Student not found.", 404)
+                return
+            cls = conn.execute("SELECT tuition_fee FROM classes WHERE id=?", (existing["class_id"],)).fetchone()
+            rt_fee = 0.0
+            if existing["bus_route_id"]:
+                rt = conn.execute("SELECT annual_fee, active FROM bus_routes WHERE id=?", (existing["bus_route_id"],)).fetchone()
+                if rt and rt["active"] == 1:
+                    rt_fee = float(rt["annual_fee"])
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            with db._db_lock:
+                conn.execute(
+                    """
+                    UPDATE students SET status='Active', removed_at=NULL, academic_year=?,
+                    tuition_fee_annual=?, transport_fee_annual=?, updated_at=? WHERE id=?
+                    """,
+                    (year, float(cls["tuition_fee"]) if cls else existing["tuition_fee_annual"], rt_fee, db.now_iso(), sid),
+                )
+                db.log_audit(
+                    conn, "RESTORE_STUDENT", "student", sid, existing["unique_code"],
+                    {"status": existing["status"]}, {"status": "Active"}, "", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True})
+            return
+
+        m = re.match(r"^/api/students/(\d+)/remarks$", path)
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["accountant", "admin", "editor"])
+            if not user:
+                return
+            sid = int(m.group(1))
+            body = self._read_json()
+            remarks = (body.get("remarks") or "").strip()
+            existing = conn.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
+            if not existing:
+                self._send_error("Student not found.", 404)
+                return
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE students SET follow_up_remarks=?, follow_up_updated_at=?, updated_at=? WHERE id=?",
+                    (remarks, db.now_iso(), db.now_iso(), sid),
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "follow_up_remarks": remarks})
+            return
+
+        # ---------- Payments & Receipts ----------
+        if method == "POST" and path == "/api/payments":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            student_id = body.get("student_id")
+            if not student_id:
+                self._send_error("Student is required.", 400)
+                return
+            stu = conn.execute(
+                """
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                WHERE s.id=?
+                """,
+                (int(student_id),),
+            ).fetchone()
+            if not stu:
+                self._send_error("Student not found.", 404)
+                return
+            if stu["status"] != "Active":
+                self._send_error(f"Cannot collect payment for a {stu['status']} student.", 400)
+                return
+
+            fee_type = body.get("fee_type") or "Tuition Fee"
+            if fee_type not in ("Tuition Fee", "Transport Fee", "Both"):
+                self._send_error("Invalid fee type.", 400)
+                return
+
+            tuition_paid = _safe_float(body.get("tuition_paid"), 0.0)
+            transport_paid = _safe_float(body.get("transport_paid"), 0.0)
+            amount_paid = _safe_float(body.get("amount_paid"), 0.0)
+            discount = _safe_float(body.get("discount_amount"), 0.0)
+            discount_reason = (body.get("discount_reason") or "").strip()
+            payment_mode = (body.get("payment_mode") or "Cash").strip()
+            payment_ref = (body.get("payment_reference") or "").strip()
+            period_label = (body.get("period_label") or "").strip()
+
+            if tuition_paid < 0 or transport_paid < 0 or amount_paid < 0 or discount < 0:
+                self._send_error("Negative payment or discount amounts are not allowed.", 400)
+                return
+
+            # Derive split cleanly
+            if fee_type == "Tuition Fee":
+                t_val = tuition_paid if tuition_paid > 0 else amount_paid
+                tr_val = 0.0
+            elif fee_type == "Transport Fee":
+                t_val = 0.0
+                tr_val = transport_paid if transport_paid > 0 else amount_paid
+            else:
+                if tuition_paid > 0 or transport_paid > 0:
+                    t_val, tr_val = tuition_paid, transport_paid
+                else:
+                    # Split total proportionally/remaining if only amount_paid was passed
+                    t_val = amount_paid
+                    tr_val = 0.0
+
+            total_now = round(t_val + tr_val, 2)
+            if total_now <= 0 and discount <= 0:
+                self._send_error("Please enter an Amount Paid (or Discount) greater than zero.", 400)
+                return
+
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            if not period_label:
+                period_label = f"Academic Year {year}"
+            now = datetime.now()
+            pdate = now.strftime("%Y-%m-%d")
+            ptime = now.strftime("%H:%M:%S")
+            created_at = now.strftime("%Y-%m-%d %H:%M:%S")
+
+            with db._db_lock:
+                rno = db.next_receipt_number(conn)
+                cur = conn.execute(
+                    """
+                    INSERT INTO payments
+                    (receipt_no, student_id, student_code, student_name, parent_name, class_name,
+                     bus_route_name, academic_year, payment_date, payment_time, created_at,
+                     fee_type, tuition_paid, transport_paid, amount_paid, discount_amount,
+                     discount_reason, payment_mode, payment_reference, period_label,
+                     collected_by_id, collected_by_username, collected_by_name, status)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'Active')
+                    """,
+                    (
+                        rno, stu["id"], stu["unique_code"], stu["student_name"], stu["parent_name"],
+                        stu["class_name"], stu["bus_route_name"] or "None", year, pdate, ptime,
+                        created_at, fee_type, t_val, tr_val, total_now, discount, discount_reason,
+                        payment_mode, payment_ref, period_label,
+                        user["id"], user["username"], user["display_name"],
+                    ),
+                )
+                pid = cur.lastrowid
+                db.log_audit(
+                    conn, "COLLECT_PAYMENT", "payment", pid, rno, None,
+                    {
+                        "student_code": stu["unique_code"], "fee_type": fee_type,
+                        "amount_paid": total_now, "discount": discount,
+                        "mode": payment_mode, "collected_by": user["display_name"],
+                    },
+                    discount_reason, user
+                )
+                conn.commit()
+
+            pdf_path, pay_d, ledger = _ensure_receipt_pdf(conn, rno)
+            backup_info = _trigger_backup()
+            settings = db.get_all_settings(conn)
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "receipt_no": rno,
+                    "payment": pay_d,
+                    "ledger": ledger,
+                    "settings": settings,
+                    "pdf_url": f"/api/payments/receipt/{rno}/pdf",
+                    "backup": backup_info,
+                },
+                201,
+            )
+            return
+
+        if method == "GET" and path == "/api/payments/daily":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            pdate = query.get("date") or db.today_str()
+            acc_filter = (query.get("accountant") or "").strip()
+
+            all_rows = conn.execute(
+                """
+                SELECT * FROM payments
+                WHERE payment_date = ?
+                ORDER BY id DESC
+                """,
+                (pdate,),
+            ).fetchall()
+            all_list = [dict(r) for r in all_rows]
+            active_list = [p for p in all_list if p["status"] in ("Active", "Recovered")]
+
+            # Per-accountant breakdown (always computed for all staff on that date)
+            by_acc = {}
+            for p in active_list:
+                uname = p["collected_by_username"]
+                if uname not in by_acc:
+                    by_acc[uname] = {
+                        "username": uname,
+                        "display_name": p["collected_by_name"],
+                        "tuition_total": 0.0,
+                        "transport_total": 0.0,
+                        "discount_total": 0.0,
+                        "grand_total": 0.0,
+                        "receipt_count": 0,
+                    }
+                by_acc[uname]["tuition_total"] += float(p["tuition_paid"])
+                by_acc[uname]["transport_total"] += float(p["transport_paid"])
+                by_acc[uname]["discount_total"] += float(p["discount_amount"])
+                by_acc[uname]["grand_total"] += float(p["amount_paid"])
+                by_acc[uname]["receipt_count"] += 1
+
+            # Filtered table
+            shown = [p for p in all_list if not acc_filter or p["collected_by_username"] == acc_filter]
+            shown_active = [p for p in shown if p["status"] in ("Active", "Recovered")]
+
+            tuition_tot = sum(float(p["tuition_paid"]) for p in shown_active)
+            transport_tot = sum(float(p["transport_paid"]) for p in shown_active)
+            discount_tot = sum(float(p["discount_amount"]) for p in shown_active)
+            grand_tot = sum(float(p["amount_paid"]) for p in shown_active)
+
+            self._send_json({
+                "date": pdate,
+                "accountant_filter": acc_filter,
+                "tuition_total": tuition_tot,
+                "transport_total": transport_tot,
+                "discount_total": discount_tot,
+                "grand_total": grand_tot,
+                "receipt_count": len(shown_active),
+                "by_accountant": list(by_acc.values()),
+                "payments": shown,
+            })
+            return
+
+        if method == "GET" and path == "/api/payments":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            sql = "SELECT * FROM payments WHERE 1=1"
+            params = []
+            if query.get("date"):
+                sql += " AND payment_date = ?"
+                params.append(query["date"])
+            if query.get("collected_by"):
+                sql += " AND collected_by_username = ?"
+                params.append(query["collected_by"])
+            if query.get("status"):
+                sql += " AND status = ?"
+                params.append(query["status"])
+            if query.get("q"):
+                qv = f"%{query['q'].strip()}%"
+                sql += " AND (receipt_no LIKE ? OR student_code LIKE ? OR student_name LIKE ?)"
+                params.extend([qv, qv, qv])
+            sql += " ORDER BY id DESC LIMIT ?"
+            params.append(min(int(query.get("limit", 250)), 1000))
+            self._send_json([dict(r) for r in conn.execute(sql, params).fetchall()])
+            return
+
+        m = re.match(r"^/api/payments/receipt/([^/]+)/pdf$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            rno = unquote(m.group(1)).strip().upper()
+            pdf_path, pay_d, _ = _ensure_receipt_pdf(conn, rno)
+            if not pdf_path:
+                self._send_error(f"Receipt '{rno}' not found.", 404)
+                return
+            dl = query.get("download") == "1"
+            self._send_file(
+                pdf_path,
+                content_type="application/pdf",
+                download_name=f"{rno}_Sri_Keerthana_Receipt.pdf" if dl else None,
+            )
+            return
+
+        m = re.match(r"^/api/payments/receipt/([^/]+)/void$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rno = unquote(m.group(1)).strip().upper()
+            body = self._read_json()
+            reason = (body.get("reason") or "Voided by Admin").strip()
+            pay = conn.execute("SELECT * FROM payments WHERE receipt_no=?", (rno,)).fetchone()
+            if not pay:
+                self._send_error(f"Receipt '{rno}' not found.", 404)
+                return
+            if pay["status"] == "Voided":
+                self._send_error("This receipt is already voided.", 400)
+                return
+            old_val = {
+                "status": pay["status"], "amount_paid": pay["amount_paid"],
+                "discount_amount": pay["discount_amount"], "payment_mode": pay["payment_mode"],
+            }
+            new_val = {
+                "status": "Voided", "amount_paid": pay["amount_paid"],
+                "discount_amount": pay["discount_amount"], "payment_mode": pay["payment_mode"],
+            }
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE payments SET status='Voided', modified_by=?, modified_at=?, modify_note=? WHERE id=?",
+                    (user["display_name"], db.now_iso(), reason, pay["id"]),
+                )
+                db.log_audit(conn, "VOID_RECEIPT", "payment", pay["id"], rno, old_val, new_val, reason, user)
+                conn.commit()
+            _ensure_receipt_pdf(conn, rno)
+            _trigger_backup()
+            self._send_json({"ok": True, "receipt_no": rno, "status": "Voided"})
+            return
+
+        m = re.match(r"^/api/payments/receipt/([^/]+)$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            rno = unquote(m.group(1)).strip().upper()
+            pay = conn.execute("SELECT * FROM payments WHERE receipt_no=?", (rno,)).fetchone()
+            if not pay:
+                self._send_error(f"Receipt '{rno}' not found.", 404)
+                return
+            pay_d = dict(pay)
+            stu = conn.execute(
+                """
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                WHERE s.id=?
+                """,
+                (pay_d["student_id"],),
+            ).fetchone()
+            ledger = db.compute_student_ledger_row(conn, stu, pay_d["academic_year"]) if stu else {}
+            audits = [
+                dict(a) for a in conn.execute(
+                    "SELECT * FROM audit_logs WHERE entity_type='payment' AND entity_ref=? ORDER BY id DESC", (rno,)
+                ).fetchall()
+            ]
+            self._send_json({
+                "payment": pay_d,
+                "ledger": ledger,
+                "settings": db.get_all_settings(conn),
+                "audit_logs": audits,
+                "pdf_url": f"/api/payments/receipt/{rno}/pdf",
+            })
+            return
+
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rno = unquote(m.group(1)).strip().upper()
+            pay = conn.execute("SELECT * FROM payments WHERE receipt_no=?", (rno,)).fetchone()
+            if not pay:
+                self._send_error(f"Receipt '{rno}' not found.", 404)
+                return
+            body = self._read_json()
+            fee_type = body.get("fee_type") or pay["fee_type"]
+            t_paid = _safe_float(body.get("tuition_paid"), pay["tuition_paid"])
+            tr_paid = _safe_float(body.get("transport_paid"), pay["transport_paid"])
+            disc = _safe_float(body.get("discount_amount"), pay["discount_amount"])
+            d_reason = (body.get("discount_reason") if body.get("discount_reason") is not None else pay["discount_reason"]).strip()
+            mode = (body.get("payment_mode") or pay["payment_mode"]).strip()
+            ref = (body.get("payment_reference") if body.get("payment_reference") is not None else pay["payment_reference"]).strip()
+            note = (body.get("modify_note") or "Corrected by Admin").strip()
+            if t_paid < 0 or tr_paid < 0 or disc < 0:
+                self._send_error("Amounts cannot be negative.", 400)
+                return
+            amt_paid = round(t_paid + tr_paid, 2)
+            old_val = {
+                "status": pay["status"], "fee_type": pay["fee_type"],
+                "tuition_paid": pay["tuition_paid"], "transport_paid": pay["transport_paid"],
+                "amount_paid": pay["amount_paid"], "discount_amount": pay["discount_amount"],
+                "payment_mode": pay["payment_mode"],
+            }
+            new_val = {
+                "status": "Recovered", "fee_type": fee_type,
+                "tuition_paid": t_paid, "transport_paid": tr_paid,
+                "amount_paid": amt_paid, "discount_amount": disc,
+                "payment_mode": mode,
+            }
+            with db._db_lock:
+                conn.execute(
+                    """
+                    UPDATE payments
+                    SET fee_type=?, tuition_paid=?, transport_paid=?, amount_paid=?,
+                        discount_amount=?, discount_reason=?, payment_mode=?, payment_reference=?,
+                        status='Recovered', modified_by=?, modified_at=?, modify_note=?
+                    WHERE id=?
+                    """,
+                    (fee_type, t_paid, tr_paid, amt_paid, disc, d_reason, mode, ref,
+                     user["display_name"], db.now_iso(), note, pay["id"]),
+                )
+                db.log_audit(conn, "EDIT_RECEIPT", "payment", pay["id"], rno, old_val, new_val, note, user)
+                conn.commit()
+            _, updated_pay, ledger = _ensure_receipt_pdf(conn, rno)
+            _trigger_backup()
+            self._send_json({"ok": True, "payment": updated_pay, "ledger": ledger})
+            return
+
+        # ---------- Admin Overview & Actions ----------
+        if method == "GET" and path == "/api/admin/overview":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            settings = db.get_all_settings(conn)
+            year = settings.get("academic_year", "2026-27")
+            active_students = db.fetch_students_with_ledger(conn, "Active")
+
+            total_tuition_due = sum(s["tuition_fee_annual"] for s in active_students)
+            total_transport_due = sum(s["transport_fee_annual"] for s in active_students)
+            gross_total_due = total_tuition_due + total_transport_due
+            total_discount = sum(s["discount_given"] for s in active_students)
+            total_collected = sum(s["total_paid"] for s in active_students)
+            total_pending = sum(s["remaining_balance"] for s in active_students)
+            tuition_collected = sum(s["tuition_paid"] for s in active_students)
+            transport_collected = sum(s["transport_paid"] for s in active_students)
+
+            paid_count = sum(1 for s in active_students if s["fee_status"] == "Paid")
+            partial_count = sum(1 for s in active_students if s["fee_status"] == "Partial")
+            pending_count = sum(1 for s in active_students if s["fee_status"] == "Pending")
+
+            today = db.today_str()
+            today_rows = conn.execute(
+                "SELECT * FROM payments WHERE payment_date=? AND status IN ('Active','Recovered')",
+                (today,),
+            ).fetchall()
+            acc_summary = {}
+            for u in conn.execute("SELECT username, display_name FROM users WHERE role='accountant' ORDER BY username").fetchall():
+                acc_summary[u["username"]] = {"username": u["username"], "display_name": u["display_name"], "today_total": 0.0, "today_count": 0}
+            for p in today_rows:
+                un = p["collected_by_username"]
+                if un not in acc_summary:
+                    acc_summary[un] = {"username": un, "display_name": p["collected_by_name"], "today_total": 0.0, "today_count": 0}
+                acc_summary[un]["today_total"] += float(p["amount_paid"])
+                acc_summary[un]["today_count"] += 1
+
+            # Class-wise summary
+            class_rows = conn.execute("SELECT id, name, sort_order, tuition_fee FROM classes ORDER BY sort_order").fetchall()
+            class_summary = []
+            for cr in class_rows:
+                stus = [s for s in active_students if s["class_id"] == cr["id"]]
+                class_summary.append({
+                    "class_id": cr["id"],
+                    "class_name": cr["name"],
+                    "tuition_fee": float(cr["tuition_fee"]),
+                    "students": len(stus),
+                    "total_due": sum(s["gross_total_fee"] for s in stus),
+                    "discount": sum(s["discount_given"] for s in stus),
+                    "collected": sum(s["total_paid"] for s in stus),
+                    "pending": sum(s["remaining_balance"] for s in stus),
+                })
+
+            removed_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Removed'").fetchone()[0]
+            graduated_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Graduated'").fetchone()[0]
+            promotions = [dict(r) for r in conn.execute("SELECT * FROM promotions ORDER BY id DESC LIMIT 10").fetchall()]
+
+            self._send_json({
+                "academic_year": year,
+                "next_suggested_year": _next_academic_year(year),
+                "total_active_students": len(active_students),
+                "removed_count": removed_count,
+                "graduated_count": graduated_count,
+                "total_tuition_due": total_tuition_due,
+                "total_transport_due": total_transport_due,
+                "gross_total_due": gross_total_due,
+                "total_discount": total_discount,
+                "total_collected": total_collected,
+                "tuition_collected": tuition_collected,
+                "transport_collected": transport_collected,
+                "total_pending": total_pending,
+                "paid_count": paid_count,
+                "partial_count": partial_count,
+                "pending_count": pending_count,
+                "today_date": today,
+                "today_total": sum(float(p["amount_paid"]) for p in today_rows),
+                "today_count": len(today_rows),
+                "today_by_accountant": list(acc_summary.values()),
+                "class_summary": class_summary,
+                "promotions": promotions,
+                "last_backup_at": settings.get("last_backup_at", ""),
+            })
+            return
+
+        if method == "POST" and path == "/api/admin/promote":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            if not body.get("confirm"):
+                self._send_error("Confirmation required before promoting all students.", 400)
+                return
+            from_year = db.get_setting(conn, "academic_year", "2026-27")
+            to_year = (body.get("new_academic_year") or _next_academic_year(from_year)).strip()
+            if not to_year:
+                self._send_error("Please enter the new academic year.", 400)
+                return
+
+            classes = conn.execute("SELECT * FROM classes ORDER BY sort_order ASC").fetchall()
+            by_order = {c["sort_order"]: c for c in classes}
+            by_id = {c["id"]: c for c in classes}
+            max_order = max(by_order.keys())
+
+            active_ledger = db.fetch_students_with_ledger(conn, "Active")
+            ts = db.now_iso()
+            promoted_cnt = 0
+            graduated_cnt = 0
+
+            with db._db_lock:
+                for s in active_ledger:
+                    conn.execute(
+                        """
+                        INSERT INTO student_history
+                        (student_id, unique_code, academic_year, class_name, bus_route_name,
+                         tuition_fee, transport_fee, total_discount, total_paid, closing_balance,
+                         archived_reason, created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?, 'Annual Promotion', ?)
+                        """,
+                        (
+                            s["id"], s["unique_code"], from_year, s["class_name"], s["bus_route_name"],
+                            s["tuition_fee_annual"], s["transport_fee_annual"],
+                            s["discount_given"], s["total_paid"], s["remaining_balance"], ts,
+                        ),
+                    )
+                    curr_cls = by_id[s["class_id"]]
+                    if curr_cls["sort_order"] >= max_order:
+                        conn.execute(
+                            "UPDATE students SET status='Graduated', updated_at=? WHERE id=?",
+                            (ts, s["id"]),
+                        )
+                        graduated_cnt += 1
+                    else:
+                        next_cls = by_order[curr_cls["sort_order"] + 1]
+                        conn.execute(
+                            """
+                            UPDATE students
+                            SET class_id=?, academic_year=?, tuition_fee_annual=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (next_cls["id"], to_year, float(next_cls["tuition_fee"]), ts, s["id"]),
+                        )
+                        promoted_cnt += 1
+
+                db.set_setting(conn, "academic_year", to_year)
+                conn.execute(
+                    """
+                    INSERT INTO promotions (from_year, to_year, promoted_count, graduated_count, performed_by, performed_at)
+                    VALUES (?,?,?,?,?,?)
+                    """,
+                    (from_year, to_year, promoted_cnt, graduated_cnt, user["display_name"], ts),
+                )
+                db.log_audit(
+                    conn, "PROMOTE_ALL_STUDENTS", "system", None, f"{from_year} -> {to_year}",
+                    {"academic_year": from_year, "active_students": len(active_ledger)},
+                    {"academic_year": to_year, "promoted": promoted_cnt, "graduated": graduated_cnt},
+                    "Annual class upgrade", user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({
+                "ok": True,
+                "from_year": from_year,
+                "to_year": to_year,
+                "promoted_count": promoted_cnt,
+                "graduated_count": graduated_cnt,
+            })
+            return
+
+        if method == "GET" and path == "/api/admin/audit-logs":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rows = conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200").fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        if method == "GET" and path == "/api/admin/users":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rows = conn.execute(
+                "SELECT id, username, display_name, role, active, created_at FROM users ORDER BY id ASC"
+            ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        m = re.match(r"^/api/admin/users/(\d+)$", path)
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            uid = int(m.group(1))
+            body = self._read_json()
+            target = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not target:
+                self._send_error("User not found.", 404)
+                return
+            display_name = (body.get("display_name") or target["display_name"]).strip()
+            new_pw = (body.get("password") or "").strip()
+            with db._db_lock:
+                if new_pw:
+                    if len(new_pw) < 4:
+                        self._send_error("Password must be at least 4 characters.", 400)
+                        return
+                    conn.execute(
+                        "UPDATE users SET display_name=?, password_hash=? WHERE id=?",
+                        (display_name, db.hash_password(new_pw), uid),
+                    )
+                else:
+                    conn.execute("UPDATE users SET display_name=? WHERE id=?", (display_name, uid))
+                db.log_audit(
+                    conn, "UPDATE_USER", "user", uid, target["username"],
+                    {"display_name": target["display_name"]},
+                    {"display_name": display_name, "password_changed": bool(new_pw)},
+                    "", user
+                )
+                conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        if method == "PUT" and path == "/api/admin/settings":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            allowed = ["school_name", "school_subtitle", "school_address", "school_phone", "academic_year"]
+            with db._db_lock:
+                for k in allowed:
+                    if k in body and body[k] is not None:
+                        db.set_setting(conn, k, str(body[k]).strip())
+                db.log_audit(conn, "UPDATE_SETTINGS", "settings", None, "school", None, {k: body.get(k) for k in allowed if k in body}, "", user)
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "settings": db.get_all_settings(conn)})
+            return
+
+        # ---------- Excel Backup ----------
+        if method == "GET" and path == "/api/backup/status":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            exists = os.path.isfile(excel_backup.LATEST_BACKUP_PATH)
+            size = os.path.getsize(excel_backup.LATEST_BACKUP_PATH) if exists else 0
+            self._send_json({
+                "exists": exists,
+                "last_backup_at": db.get_setting(conn, "last_backup_at", ""),
+                "size_bytes": size,
+                "filename": os.path.basename(excel_backup.LATEST_BACKUP_PATH),
+            })
+            return
+
+        if method == "POST" and path == "/api/backup/generate":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            info = _trigger_backup()
+            if not info:
+                self._send_error("Failed to generate Excel backup.", 500)
+                return
+            self._send_json({"ok": True, **info})
+            return
+
+        if method == "GET" and path == "/api/backup/download":
+            user = self._require_auth(conn, ["accountant", "admin"])
+            if not user:
+                return
+            if not os.path.isfile(excel_backup.LATEST_BACKUP_PATH):
+                _trigger_backup()
+            self._send_file(
+                excel_backup.LATEST_BACKUP_PATH,
+                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                download_name=f"Sri_Keerthana_Fee_Backup_{db.today_str()}.xlsx",
+            )
+            return
+
+        self._send_error(f"API endpoint not found: {method} {path}", 404)
+
+
+def run(port: int = 8787):
+    db.init_db()
+    _seed_missing_receipt_pdfs()
+    _trigger_backup()
+    server = ThreadingHTTPServer(("0.0.0.0", port), AppHandler)
+    print(f"\n========================================================")
+    print(f"  Sri Keerthana High School — Fee Management Software")
+    print(f"  Running at: http://localhost:{port}")
+    print(f"  Database:   {db.DB_PATH}")
+    print(f"  Backup:     {excel_backup.LATEST_BACKUP_PATH}")
+    print(f"========================================================\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down cleanly...")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    p = int(os.environ.get("PORT", "8787"))
+    if len(sys.argv) > 1 and sys.argv[1].isdigit():
+        p = int(sys.argv[1])
+    run(p)
