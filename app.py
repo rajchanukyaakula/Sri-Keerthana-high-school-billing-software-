@@ -15,8 +15,15 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATIC_DIR = os.path.join(BASE_DIR, "static")
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if BASE_DIR.endswith(".app/Contents/MacOS"):
+        BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
+    RESOURCE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    RESOURCE_DIR = BASE_DIR
+STATIC_DIR = os.path.join(RESOURCE_DIR, "static")
 
 sys.path.insert(0, BASE_DIR)
 import db
@@ -1469,6 +1476,9 @@ def run(port: int = 8787):
     print(f"  Database:   {db.DB_PATH}")
     print(f"  Backup:     {excel_backup.LATEST_BACKUP_PATH}")
     print(f"========================================================\n")
+    if getattr(sys, "frozen", False):
+        import threading, webbrowser
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

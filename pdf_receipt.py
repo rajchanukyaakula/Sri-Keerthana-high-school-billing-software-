@@ -11,9 +11,17 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+import sys
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if BASE_DIR.endswith(".app/Contents/MacOS"):
+        BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
+    RESOURCE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    RESOURCE_DIR = BASE_DIR
 RECEIPTS_DIR = os.path.join(BASE_DIR, "backups", "receipts")
-LOGO_PATH = os.path.join(BASE_DIR, "static", "assets", "school-logo.jpg")
+LOGO_PATH = os.path.join(RESOURCE_DIR, "static", "assets", "school-logo.jpg")
 
 # Colors matching sample receipt
 BLUE = colors.HexColor("#1E40AF")

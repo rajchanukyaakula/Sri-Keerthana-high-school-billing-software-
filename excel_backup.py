@@ -13,7 +13,13 @@ from openpyxl.utils import get_column_letter
 
 import db
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+import sys
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if BASE_DIR.endswith(".app/Contents/MacOS"):
+        BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 DAILY_DIR = os.path.join(BACKUP_DIR, "daily")
 LATEST_BACKUP_PATH = os.path.join(BACKUP_DIR, "Sri_Keerthana_Fee_Backup_Latest.xlsx")

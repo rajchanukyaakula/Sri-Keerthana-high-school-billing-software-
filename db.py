@@ -11,7 +11,14 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+import sys
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    # Inside macOS .app bundle Contents/MacOS -> place data beside the .app bundle
+    if BASE_DIR.endswith(".app/Contents/MacOS"):
+        BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 DB_PATH = os.path.join(DATA_DIR, "school_fees.db")
 
