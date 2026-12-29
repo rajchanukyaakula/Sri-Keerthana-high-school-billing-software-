@@ -5,7 +5,7 @@
    ========================================================================= */
 
 window.AdminModule = (function () {
-  const { esc, fmtINR, fmtDate, fmtDateTime, todayISO, statusBadge, toast, showModal, confirmDialog, icons } = window.Utils;
+  const { esc, fmtINR, fmtDate, fmtDateTime, todayISO, statusBadge, syncMiniBadge, toast, showModal, confirmDialog, icons } = window.Utils;
 
   const TABS = [
     { id: "overview", label: "Overview", icon: icons.home },
@@ -1026,7 +1026,7 @@ window.AdminModule = (function () {
       </div>
       <div class="card"><div class="table-wrap"><table class="data-table">
         <thead><tr><th>Time</th><th>Receipt No.</th><th>Code</th><th>Student Name</th><th>Class</th><th>Fee Type</th><th class="num">Amount</th><th class="num">Discount</th><th>Mode</th><th>Collected By</th><th class="center">Status</th></tr></thead>
-        <tbody>${report.payments.map((p) => `<tr><td>${esc((p.payment_time || "").slice(0, 5))}</td><td><span class="code-chip">${esc(p.receipt_no)}</span></td><td>${esc(p.student_code)}</td><td><strong>${esc(p.student_name)}</strong></td><td>${esc(p.class_name)}</td><td>${esc(p.fee_type)}</td><td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td><td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td><td>${esc(p.payment_mode)}</td><td>${esc(p.collected_by_name)}</td><td class="center">${statusBadge(p.status)}</td></tr>`).join("") || `<tr><td colspan="11" class="center text-muted" style="padding:24px;">No payments on this date.</td></tr>`}</tbody>
+        <tbody>${report.payments.map((p) => `<tr><td>${esc((p.payment_time || "").slice(0, 5))}</td><td><span class="code-chip">${esc(p.receipt_no)}</span>${syncMiniBadge(p.sync_status)}</td><td>${esc(p.student_code)}</td><td><strong>${esc(p.student_name)}</strong></td><td>${esc(p.class_name)}</td><td>${esc(p.fee_type)}</td><td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td><td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td><td>${esc(p.payment_mode)}</td><td>${esc(p.collected_by_name)}</td><td class="center">${statusBadge(p.status)}</td></tr>`).join("") || `<tr><td colspan="11" class="center text-muted" style="padding:24px;">No payments on this date.</td></tr>`}</tbody>
       </table></div></div>
     `;
     container.querySelector("#adm-daily-date").onchange = (e) => { state.dailyDate = e.target.value; renderDailySummary(container); };
@@ -1038,14 +1038,59 @@ window.AdminModule = (function () {
   // SETTINGS & AUDIT
   // -----------------------------------------------------------------------
   async function renderSettingsAudit(container) {
-    const [users, logs, storage] = await Promise.all([
+    const [users, logs, storage, syncSt, syncQ] = await Promise.all([
       API.get("/api/admin/users"),
       API.get("/api/admin/audit-logs"),
       API.get("/api/storage/info"),
+      API.get("/api/sync/status"),
+      API.get("/api/sync/queue"),
     ]);
     const s = App.getSettings();
     container.innerHTML = `
-      <div class="dash-header"><div class="dash-header-left"><img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" /><div><h2>School Settings, PDF Folders, Staff Logins &amp; Audit Log</h2></div></div></div>
+      <div class="dash-header"><div class="dash-header-left"><img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" /><div><h2>School Settings, Cloud Sync, PDF Folders, Staff Logins &amp; Audit Log</h2></div></div></div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>${icons.history} Offline-First Cloud Sync (PostgreSQL / Neon / Supabase)</h3>
+          <div class="flex-gap">
+            <span class="badge ${syncSt.online ? "badge-green" : "badge-amber"}">${syncSt.online ? "Online" : (syncSt.cloud_configured ? "Offline" : "Local-Only Mode")}</span>
+            <span class="badge badge-amber">Pending: ${syncSt.pending_count}</span>
+            <span class="badge badge-red">Failed: ${syncSt.failed_count}</span>
+            <span class="badge badge-green">Synced: ${syncSt.synced_count}</span>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="form-hint mb-2">
+            Every student, payment, concession, remark, and receipt correction is saved to local <strong>SQLite</strong> first (works 100% offline!).
+            When connected, queued items push to PostgreSQL every 30s using idempotent UUID upserts. Set <code>DATABASE_URL</code> env var or paste it below:
+          </div>
+          <form id="form-sync-cfg" class="flex-gap">
+            <input id="sync-dsn" type="password" class="form-control" style="flex:1;min-width:260px;" value="${esc(s.cloud_database_url || "")}" placeholder="postgresql://user:pass@host/dbname?sslmode=require" />
+            <button type="submit" class="btn btn-primary">Save &amp; Sync Now</button>
+            <button type="button" class="btn btn-outline" id="btn-cfg-sync-now">Sync Now</button>
+          </form>
+          ${syncSt.last_error ? `<div class="alert alert-warning mt-2">Last sync error: <code>${esc(syncSt.last_error)}</code></div>` : ""}
+          <div class="form-hint mt-2">Last Synced: <strong>${esc(fmtDateTime(syncSt.last_synced_at))}</strong> &bull; Cloud schema file: <code>cloud_schema.sql</code></div>
+          ${syncQ.length ? `
+            <div class="table-wrap mt-3">
+              <table class="data-table">
+                <thead><tr><th>Time</th><th>Table</th><th>Op</th><th>Record UUID</th><th class="center">Status</th><th class="center">Retries</th><th>Error</th></tr></thead>
+                <tbody>
+                  ${syncQ.slice(0, 12).map((q) => `<tr>
+                    <td class="no-wrap">${esc(fmtDateTime(q.created_at))}</td>
+                    <td><strong>${esc(q.table_name)}</strong></td>
+                    <td>${esc(q.operation)}</td>
+                    <td style="font-size:11px;"><code>${esc(String(q.record_id).slice(0, 13))}...</code></td>
+                    <td class="center">${statusBadge(q.status)}</td>
+                    <td class="center">${q.retry_count}</td>
+                    <td style="font-size:11px;">${esc(q.last_error || "—")}</td>
+                  </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          ` : `<div class="form-hint mt-2">Sync queue is currently empty. New payments/edits appear here automatically.</div>`}
+        </div>
+      </div>
 
       <div class="card">
         <div class="card-header"><h3>${icons.download} Local Computer PDF Storage Folders (Hard Disk)</h3></div>
@@ -1103,6 +1148,21 @@ window.AdminModule = (function () {
         <tbody>${logs.map((l) => `<tr><td class="no-wrap">${esc(fmtDateTime(l.performed_at))}</td><td><strong>${esc(l.action)}</strong></td><td>${esc(l.entity_ref || "-")}</td><td>${esc(l.performed_by)}</td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.old_value || "-")}</code></td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.new_value || "-")}</code></td><td>${esc(l.reason || "")}</td></tr>`).join("")}</tbody>
       </table></div></div>
     `;
+    container.querySelector("#form-sync-cfg").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await API.put("/api/sync/config", { cloud_database_url: container.querySelector("#sync-dsn").value.trim() });
+        toast(res.online ? "Connected to cloud PostgreSQL & synced!" : "Saved! Running safely in offline mode until reachable.", res.online ? "success" : "warning", 4500);
+        App.refreshSyncBadge();
+        renderSettingsAudit(container);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+    container.querySelector("#btn-cfg-sync-now").onclick = async () => {
+      await App.syncNow(false);
+      renderSettingsAudit(container);
+    };
     container.querySelectorAll(".btn-test-dir").forEach((btn) => {
       btn.onclick = async () => {
         const val = container.querySelector(`#${btn.dataset.target}`).value.trim();

@@ -30,6 +30,7 @@ import db
 import excel_backup
 import pdf_hallticket
 import pdf_receipt
+import sync_engine
 
 SESSION_TTL_HOURS = 18
 COOKIE_NAME = "sk_session"
@@ -109,6 +110,43 @@ def _collect_eligible_hall_tickets(conn, exam: dict, cid=None, sid=None) -> list
             "subjects": sub_rows,
         })
     return tickets
+
+
+def _queue_row(conn, table_name: str, row_id: int, operation: str):
+    """Fetch row by integer id and push its latest snapshot into sync_queue."""
+    if table_name == "students":
+        row = conn.execute(
+            """
+            SELECT s.*, c.name AS class_name, COALESCE(b.route_name, 'None') AS bus_route_name
+            FROM students s JOIN classes c ON c.id=s.class_id LEFT JOIN bus_routes b ON b.id=s.bus_route_id
+            WHERE s.id=?
+            """,
+            (row_id,),
+        ).fetchone()
+    elif table_name == "concession_requests":
+        row = conn.execute(
+            "SELECT cr.*, s.unique_code AS student_code FROM concession_requests cr JOIN students s ON s.id=cr.student_id WHERE cr.id=?",
+            (row_id,),
+        ).fetchone()
+    elif table_name == "hall_ticket_requests":
+        row = conn.execute(
+            "SELECT hr.*, s.unique_code AS student_code FROM hall_ticket_requests hr JOIN students s ON s.id=hr.student_id WHERE hr.id=?",
+            (row_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(f"SELECT * FROM {table_name} WHERE id=?", (row_id,)).fetchone()
+    if not row:
+        return
+    d = dict(row)
+    rec_uuid = d.get("uuid") or db.new_uuid()
+    ts = db.now_iso()
+    if not d.get("uuid"):
+        conn.execute(f"UPDATE {table_name} SET uuid=? WHERE id=?", (rec_uuid, row_id))
+        d["uuid"] = rec_uuid
+    conn.execute(f"UPDATE {table_name} SET sync_status='PENDING', updated_at=? WHERE id=?", (ts, row_id))
+    d["updated_at"] = ts
+    d["sync_status"] = "PENDING"
+    db.enqueue_sync(conn, "fee_payments" if table_name == "payments" else table_name, rec_uuid, operation, d)
 
 
 def _trigger_backup():
@@ -249,7 +287,7 @@ class AppHandler(BaseHTTPRequestHandler):
             return None
         row = conn.execute(
             """
-            SELECT u.id, u.username, u.display_name, u.role, u.active, s.expires_at, s.token
+            SELECT u.id, u.username, u.display_name, u.role, u.receipt_prefix, u.active, s.expires_at, s.token
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token = ?
@@ -465,6 +503,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "UPDATE students SET tuition_fee_annual=?, updated_at=? WHERE class_id=? AND status='Active'",
                     (fee, db.now_iso(), cid),
                 )
+                _queue_row(conn, "classes", cid, "UPDATE")
                 db.log_audit(
                     conn, "UPDATE_CLASS_FEE", "class", cid, cls["name"],
                     old_val, new_val,
@@ -520,6 +559,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     )
                     rid = cur.lastrowid
                 db.log_audit(conn, "ADD_ROUTE", "bus_route", rid, rname, None, {"route_name": rname, "annual_fee": fee}, "", user)
+                _queue_row(conn, "bus_routes", rid, "INSERT")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "id": rid}, 201)
@@ -559,6 +599,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"route_name": existing["route_name"], "annual_fee": existing["annual_fee"]},
                     {"route_name": rname, "annual_fee": fee}, "", user
                 )
+                _queue_row(conn, "bus_routes", rid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True})
@@ -584,6 +625,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"route_name": existing["route_name"], "annual_fee": existing["annual_fee"]},
                     {"active": 0, "cleared_active_students": affected}, "", user
                 )
+                _queue_row(conn, "bus_routes", rid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "cleared_students": affected})
@@ -753,15 +795,19 @@ class AppHandler(BaseHTTPRequestHandler):
                      aadhar, admission_no, conc_reason, conc_status, ts, ts),
                 )
                 sid = cur.lastrowid
+                stu_uuid = db.new_uuid()
+                conn.execute("UPDATE students SET uuid=? WHERE id=?", (stu_uuid, sid))
+                _queue_row(conn, "students", sid, "INSERT")
                 if req_tuition_conc or req_transport_conc:
-                    conn.execute(
+                    cr_cur = conn.execute(
                         """
                         INSERT INTO concession_requests
-                        (student_id, request_tuition, request_transport, reason, status, requested_by, requested_at)
-                        VALUES (?,?,?,?,'Pending',?,?)
+                        (uuid, student_id, request_tuition, request_transport, reason, status, requested_by, requested_at, sync_status, updated_at)
+                        VALUES (?,?,?,?,?,'Pending',?,?,'PENDING',?)
                         """,
-                        (sid, req_tuition_conc, req_transport_conc, conc_reason, user["display_name"], ts),
+                        (db.new_uuid(), sid, req_tuition_conc, req_transport_conc, conc_reason, user["display_name"], ts, ts),
                     )
+                    _queue_row(conn, "concession_requests", cr_cur.lastrowid, "INSERT")
                 db.log_audit(
                     conn, "ADD_STUDENT", "student", sid, code, None,
                     {"unique_code": code, "student_name": sname, "class": cls["name"], "route": route_name,
@@ -862,6 +908,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"unique_code": code, "student_name": sname, "class": cls["name"], "phone": phone},
                     "", user
                 )
+                _queue_row(conn, "students", sid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True})
@@ -898,6 +945,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"status": existing["status"]}, {"status": "Removed", "exit_type": exit_type},
                     reason, user
                 )
+                _queue_row(conn, "students", sid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "exit_type": exit_type})
@@ -932,6 +980,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     conn, "RESTORE_STUDENT", "student", sid, existing["unique_code"],
                     {"status": existing["status"]}, {"status": "Active"}, "", user
                 )
+                _queue_row(conn, "students", sid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True})
@@ -951,9 +1000,16 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             with db._db_lock:
                 conn.execute(
-                    "UPDATE students SET follow_up_remarks=?, follow_up_updated_at=?, updated_at=? WHERE id=?",
+                    "UPDATE students SET follow_up_remarks=?, follow_up_updated_at=?, updated_at=?, sync_status='PENDING' WHERE id=?",
                     (remarks, db.now_iso(), db.now_iso(), sid),
                 )
+                _queue_row(conn, "students", sid, "UPDATE")
+                db.enqueue_sync(conn, "follow_up_remarks", db.new_uuid(), "INSERT", {
+                    "student_code": existing["unique_code"],
+                    "remarks": remarks,
+                    "updated_by": user["display_name"],
+                    "updated_at": db.now_iso(),
+                })
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "follow_up_remarks": remarks})
@@ -1033,26 +1089,28 @@ class AppHandler(BaseHTTPRequestHandler):
             created_at = now.strftime("%Y-%m-%d %H:%M:%S")
 
             with db._db_lock:
-                rno = db.next_receipt_number(conn)
+                rno = db.next_receipt_number(conn, user)
+                pay_uuid = db.new_uuid()
                 cur = conn.execute(
                     """
                     INSERT INTO payments
-                    (receipt_no, student_id, student_code, student_name, parent_name, class_name,
+                    (uuid, receipt_no, student_id, student_code, student_name, parent_name, class_name,
                      bus_route_name, academic_year, payment_date, payment_time, created_at,
                      fee_type, tuition_paid, transport_paid, amount_paid, discount_amount,
                      discount_reason, payment_mode, payment_reference, period_label,
-                     collected_by_id, collected_by_username, collected_by_name, status)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'Active')
+                     collected_by_id, collected_by_username, collected_by_name, status, sync_status, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'Active','PENDING',?)
                     """,
                     (
-                        rno, stu["id"], stu["unique_code"], stu["student_name"], stu["parent_name"],
+                        pay_uuid, rno, stu["id"], stu["unique_code"], stu["student_name"], stu["parent_name"],
                         stu["class_name"], stu["bus_route_name"] or "None", year, pdate, ptime,
                         created_at, fee_type, t_val, tr_val, total_now, discount, discount_reason,
                         payment_mode, payment_ref, period_label,
-                        user["id"], user["username"], user["display_name"],
+                        user["id"], user["username"], user["display_name"], created_at,
                     ),
                 )
                 pid = cur.lastrowid
+                _queue_row(conn, "payments", pid, "INSERT")
                 db.log_audit(
                     conn, "COLLECT_PAYMENT", "payment", pid, rno, None,
                     {
@@ -1210,9 +1268,10 @@ class AppHandler(BaseHTTPRequestHandler):
             }
             with db._db_lock:
                 conn.execute(
-                    "UPDATE payments SET status='Voided', modified_by=?, modified_at=?, modify_note=? WHERE id=?",
-                    (user["display_name"], db.now_iso(), reason, pay["id"]),
+                    "UPDATE payments SET status='Voided', modified_by=?, modified_at=?, modify_note=?, updated_at=?, sync_status='PENDING' WHERE id=?",
+                    (user["display_name"], db.now_iso(), reason, db.now_iso(), pay["id"]),
                 )
+                _queue_row(conn, "payments", pay["id"], "UPDATE")
                 db.log_audit(conn, "VOID_RECEIPT", "payment", pay["id"], rno, old_val, new_val, reason, user)
                 conn.commit()
             _ensure_receipt_pdf(conn, rno)
@@ -1298,12 +1357,14 @@ class AppHandler(BaseHTTPRequestHandler):
                     UPDATE payments
                     SET fee_type=?, tuition_paid=?, transport_paid=?, amount_paid=?,
                         discount_amount=?, discount_reason=?, payment_mode=?, payment_reference=?,
-                        status='Recovered', modified_by=?, modified_at=?, modify_note=?
+                        status='Recovered', modified_by=?, modified_at=?, modify_note=?,
+                        updated_at=?, sync_status='PENDING'
                     WHERE id=?
                     """,
                     (fee_type, t_paid, tr_paid, amt_paid, disc, d_reason, mode, ref,
-                     user["display_name"], db.now_iso(), note, pay["id"]),
+                     user["display_name"], db.now_iso(), note, db.now_iso(), pay["id"]),
                 )
+                _queue_row(conn, "payments", pay["id"], "UPDATE")
                 db.log_audit(conn, "EDIT_RECEIPT", "payment", pay["id"], rno, old_val, new_val, note, user)
                 conn.commit()
             _, updated_pay, ledger = _ensure_receipt_pdf(conn, rno)
@@ -1519,6 +1580,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 )
                 db.log_audit(conn, "REQUEST_CONCESSION", "concession", cur.lastrowid, stu["unique_code"], None,
                              {"tuition": req_t, "transport": req_tr}, reason, user)
+                _queue_row(conn, "concession_requests", cur.lastrowid, "INSERT")
+                _queue_row(conn, "students", sid, "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "id": cur.lastrowid}, 201)
@@ -1574,6 +1637,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"status": new_status, "tuition_free": cr["request_tuition"], "transport_free": cr["request_transport"]},
                     admin_note or cr["reason"], user
                 )
+                _queue_row(conn, "concession_requests", req_id, "UPDATE")
+                _queue_row(conn, "students", cr["student_id"], "UPDATE")
                 conn.commit()
             _trigger_backup()
             self._send_json({"ok": True, "status": new_status})
@@ -1862,6 +1927,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 )
                 db.log_audit(conn, "REQUEST_HALL_TICKET", "hall_ticket", cur.lastrowid, f"{stu['unique_code']} / {exam['name']}",
                              None, {"term": term, "term_pct": ledger[f"term{term}_pct"]}, reason, user)
+                _queue_row(conn, "hall_ticket_requests", cur.lastrowid, "INSERT")
                 conn.commit()
             self._send_json({"ok": True, "id": cur.lastrowid}, 201)
             return
@@ -1908,6 +1974,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 )
                 db.log_audit(conn, f"{action.upper()}_HALL_TICKET", "hall_ticket", rid, str(rid),
                              {"status": hr["status"]}, {"status": new_status}, admin_note or hr["reason"], user)
+                _queue_row(conn, "hall_ticket_requests", rid, "UPDATE")
                 conn.commit()
             self._send_json({"ok": True, "status": new_status})
             return
@@ -2213,6 +2280,44 @@ class AppHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "settings": db.get_all_settings(conn)})
             return
 
+        # ---------- Cloud Sync Engine APIs ----------
+        if method == "GET" and path == "/api/sync/status":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            self._send_json(sync_engine.get_status(conn))
+            return
+
+        if method == "POST" and path == "/api/sync/now":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            self._send_json(sync_engine.run_sync_once(force=True))
+            return
+
+        if method == "GET" and path == "/api/sync/queue":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rows = conn.execute(
+                "SELECT id, table_name, record_id, operation, status, retry_count, last_error, next_retry_at, created_at, updated_at FROM sync_queue ORDER BY created_at DESC LIMIT 100"
+            ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        if method == "PUT" and path == "/api/sync/config":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            dsn = (body.get("cloud_database_url") or "").strip()
+            with db._db_lock:
+                db.set_setting(conn, "cloud_database_url", dsn)
+                conn.commit()
+            res = sync_engine.run_sync_once(force=True) if dsn else sync_engine.get_status(conn)
+            self._send_json({"ok": True, **res})
+            return
+
         # ---------- Excel Backup ----------
         if method == "GET" and path == "/api/backup/status":
             user = self._require_auth(conn)
@@ -2259,6 +2364,7 @@ def run(port: int = 8787):
     db.init_db()
     _seed_missing_receipt_pdfs()
     _trigger_backup()
+    sync_engine.start_background_sync()
     server = ThreadingHTTPServer(("0.0.0.0", port), AppHandler)
     print(f"\n========================================================")
     print(f"  Sri Keerthana High School — Fee Management Software")

@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import sys
 import threading
+import uuid
 from datetime import datetime, timedelta
 
 if getattr(sys, "frozen", False):
@@ -355,8 +356,46 @@ def init_db():
             conn.close()
 
 
+def new_uuid() -> str:
+    return str(uuid.uuid4())
+
+
+def _user_receipt_prefix(user: dict | None) -> str:
+    if not user:
+        return "SK"
+    pref = (user.get("receipt_prefix") or "").strip().upper()
+    if pref:
+        return pref
+    uname = (user.get("username") or "").lower()
+    if uname == "accountant1":
+        return "ACC1"
+    if uname == "accountant2":
+        return "ACC2"
+    if uname == "admin":
+        return "ADM"
+    if uname == "editor":
+        return "EDT"
+    clean = "".join(ch for ch in uname.upper() if ch.isalnum())[:5]
+    return clean or "SK"
+
+
+def enqueue_sync(conn: sqlite3.Connection, table_name: str, record_uuid: str, operation: str, payload: dict):
+    """Queues a local mutation into sync_queue inside the caller's active SQLite transaction."""
+    ts = now_iso()
+    full_payload = dict(payload)
+    full_payload["uuid"] = record_uuid
+    full_payload.setdefault("updated_at", ts)
+    conn.execute(
+        """
+        INSERT INTO sync_queue (id, table_name, record_id, operation, payload, status, retry_count, last_error, next_retry_at, created_at, updated_at)
+        VALUES (?,?,?,?,?,'PENDING',0,'','',?,?)
+        """,
+        (new_uuid(), table_name, record_uuid, operation, json.dumps(full_payload, ensure_ascii=False, default=str), ts, ts),
+    )
+
+
 def _migrate_existing_schema(conn: sqlite3.Connection):
-    """Safely upgrades an existing DB from v1 to v2 without losing any data."""
+    """Safely upgrades an existing DB from v1 to v2/v3 (offline sync) without losing any data."""
     _ensure_column(conn, "classes", "term1_fee", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "classes", "term2_fee", "REAL NOT NULL DEFAULT 0")
     _ensure_column(conn, "classes", "term3_fee", "REAL NOT NULL DEFAULT 0")
@@ -368,6 +407,53 @@ def _migrate_existing_schema(conn: sqlite3.Connection):
     _ensure_column(conn, "students", "concession_reason", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "students", "concession_status", "TEXT NOT NULL DEFAULT 'None'")
     _ensure_column(conn, "students", "exit_type", "TEXT NOT NULL DEFAULT ''")
+
+    _ensure_column(conn, "users", "receipt_prefix", "TEXT NOT NULL DEFAULT ''")
+    conn.execute("UPDATE users SET receipt_prefix='ACC1' WHERE username='accountant1' AND receipt_prefix=''")
+    conn.execute("UPDATE users SET receipt_prefix='ACC2' WHERE username='accountant2' AND receipt_prefix=''")
+    conn.execute("UPDATE users SET receipt_prefix='ADM' WHERE username='admin' AND receipt_prefix=''")
+    conn.execute("UPDATE users SET receipt_prefix='EDT' WHERE username='editor' AND receipt_prefix=''")
+
+    # Ensure sync_queue table exists (local-first queue for cloud PostgreSQL sync)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_queue (
+            id TEXT PRIMARY KEY,
+            table_name TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            operation TEXT NOT NULL CHECK(operation IN ('INSERT','UPDATE','DELETE')),
+            payload TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','SYNCING','SYNCED','FAILED')),
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            next_retry_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON sync_queue(status, created_at)")
+
+    # Add uuid, sync_status, updated_at columns to all main synced tables & backfill UUIDs
+    synced_tables = [
+        "users", "classes", "bus_routes", "students", "payments",
+        "concession_requests", "subjects", "exams", "exam_schedules",
+        "hall_ticket_requests", "audit_logs", "promotions", "student_history",
+    ]
+    ts = now_iso()
+    for tbl in synced_tables:
+        _ensure_column(conn, tbl, "uuid", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, tbl, "sync_status", "TEXT NOT NULL DEFAULT 'PENDING'")
+        _ensure_column(conn, tbl, "updated_at", "TEXT NOT NULL DEFAULT ''")
+        # Backfill missing UUIDs & updated_at cleanly
+        missing = conn.execute(f"SELECT id FROM {tbl} WHERE uuid='' OR uuid IS NULL").fetchall()
+        for r in missing:
+            conn.execute(
+                f"UPDATE {tbl} SET uuid=?, updated_at=CASE WHEN updated_at='' OR updated_at IS NULL THEN ? ELSE updated_at END WHERE id=?",
+                (new_uuid(), ts, r["id"]),
+            )
+        conn.execute(f"UPDATE {tbl} SET updated_at=? WHERE updated_at='' OR updated_at IS NULL", (ts,))
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_uuid ON {tbl}(uuid)")
 
     # Backfill term1/2/3 fees on existing classes that still have 0
     classes = conn.execute("SELECT id, sort_order, tuition_fee, term1_fee, term2_fee, term3_fee FROM classes").fetchall()
@@ -394,6 +480,8 @@ def _seed_if_empty(conn: sqlite3.Connection):
         "active_term": "1",
         "receipts_save_dir": "",
         "halltickets_save_dir": "",
+        "cloud_database_url": "",
+        "last_synced_at": "",
         "next_receipt_seq": "1",
         "last_backup_at": "",
     }
@@ -792,11 +880,21 @@ def fetch_students_with_ledger(conn: sqlite3.Connection, status_filter: str = "A
     return [compute_student_ledger_row(conn, r, year) for r in rows]
 
 
-def next_receipt_number(conn: sqlite3.Connection) -> str:
-    seq = int(get_setting(conn, "next_receipt_seq", "1"))
-    rno = f"RCT-{seq:04d}"
+def next_receipt_number(conn: sqlite3.Connection, user: dict | None = None) -> str:
+    """
+    Conflict-free multi-PC receipt number:
+      e.g. ACC1-20261229-001 (Accountant 1)
+           ACC2-20261229-001 (Accountant 2)
+           ADM-20261229-001  (Admin)
+    So two accountants collecting offline at the same time never collide on sync.
+    """
+    prefix = _user_receipt_prefix(user)
+    date_key = datetime.now().strftime("%Y%m%d")
+    counter_key = f"rcpt_seq_{prefix}_{date_key}"
+    seq = int(get_setting(conn, counter_key, "1"))
+    rno = f"{prefix}-{date_key}-{seq:03d}"
     while conn.execute("SELECT 1 FROM payments WHERE receipt_no = ?", (rno,)).fetchone():
         seq += 1
-        rno = f"RCT-{seq:04d}"
-    set_setting(conn, "next_receipt_seq", str(seq + 1))
+        rno = f"{prefix}-{date_key}-{seq:03d}"
+    set_setting(conn, counter_key, str(seq + 1))
     return rno

@@ -13,6 +13,14 @@ window.App = (function () {
   };
   let activeTab = "";
   let lastBackupAt = "";
+  let syncTimer = null;
+  let syncStatus = { cloud_configured: false, online: false, is_syncing: false, unsynced_total: 0, last_synced_at: "" };
+
+  function registerServiceWorker() {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+  }
 
   function getUser() { return currentUser; }
   function getSettings() { return schoolSettings; }
@@ -37,6 +45,10 @@ window.App = (function () {
   }
 
   async function init() {
+    registerServiceWorker();
+    window.addEventListener("online", () => { if (currentUser) syncNow(true); });
+    window.addEventListener("offline", () => { updateSyncBadgeUI({ ...syncStatus, online: false }); });
+
     try {
       const pub = await API.get("/api/public/school");
       schoolSettings = { ...schoolSettings, ...pub };
@@ -212,6 +224,14 @@ window.App = (function () {
             </div>
 
             <div class="topbar-right">
+              <div class="sync-group">
+                <span class="sync-chip offline" id="topbar-sync-chip" title="Checking sync status...">
+                  <span class="dot"></span>
+                  <span id="topbar-sync-text">Offline Ready</span>
+                </span>
+                <button type="button" class="sync-now-btn" id="topbar-sync-now" title="Force Cloud Sync Now">Sync Now</button>
+              </div>
+
               ${canDownloadBackup ? `
                 <button class="backup-chip" id="topbar-backup-btn" title="Last backup: ${esc(fmtDateTime(lastBackupAt))}">
                   ${icons.sheet}
@@ -249,12 +269,75 @@ window.App = (function () {
     const bBtn = document.getElementById("topbar-backup-btn");
     if (bBtn) bBtn.onclick = downloadExcelBackup;
 
+    const sBtn = document.getElementById("topbar-sync-now");
+    if (sBtn) sBtn.onclick = () => syncNow(false);
+
     document.getElementById("btn-logout").onclick = logout;
     document.querySelectorAll("#subnav-tabs .nav-tab").forEach((b) => {
       b.onclick = () => switchTab(b.dataset.tab);
     });
 
     mod.render(document.getElementById("tab-content"), activeTab);
+    refreshSyncBadge();
+    if (syncTimer) clearInterval(syncTimer);
+    syncTimer = setInterval(() => { if (currentUser) refreshSyncBadge(); }, 30000);
+  }
+
+  function updateSyncBadgeUI(st) {
+    syncStatus = st || syncStatus;
+    const chip = document.getElementById("topbar-sync-chip");
+    const txt = document.getElementById("topbar-sync-text");
+    const btn = document.getElementById("topbar-sync-now");
+    if (!chip || !txt) return;
+
+    const unsynced = Number(st.unsynced_total || 0);
+    if (st.is_syncing) {
+      chip.className = "sync-chip syncing";
+      txt.textContent = "Syncing...";
+      chip.title = "Uploading queued changes to cloud PostgreSQL...";
+      if (btn) btn.disabled = true;
+    } else if (st.cloud_configured && st.online && navigator.onLine !== false && unsynced === 0) {
+      chip.className = "sync-chip online";
+      txt.textContent = "Online • Synced";
+      chip.title = `Last synced: ${fmtDateTime(st.last_synced_at)}`;
+      if (btn) btn.disabled = false;
+    } else {
+      chip.className = "sync-chip offline";
+      txt.textContent = unsynced > 0 ? `Offline Mode • ${unsynced} Pending` : "Offline Mode • 0 Pending";
+      chip.title = st.cloud_configured
+        ? (st.last_error ? `Cloud unreachable: ${st.last_error}` : `Last synced: ${fmtDateTime(st.last_synced_at)}`)
+        : "Local SQLite mode (set DATABASE_URL in Admin Settings to enable cloud PostgreSQL sync)";
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function refreshSyncBadge() {
+    try {
+      const st = await API.get("/api/sync/status");
+      updateSyncBadgeUI(st);
+    } catch (_) {
+      updateSyncBadgeUI({ ...syncStatus, online: false });
+    }
+  }
+
+  async function syncNow(silent = false) {
+    updateSyncBadgeUI({ ...syncStatus, is_syncing: true });
+    try {
+      const st = await API.post("/api/sync/now", {});
+      updateSyncBadgeUI(st);
+      if (!silent) {
+        if (!st.cloud_configured) {
+          toast("Local Offline Mode active. Configure PostgreSQL DATABASE_URL in Admin Settings to enable cloud sync.", "info", 4500);
+        } else if (st.online) {
+          toast(`Synced! Pushed: ${st.pushed || 0} | Pulled: ${st.pulled || 0}`, "success");
+        } else {
+          toast(`Cloud offline — ${st.unsynced_total} item(s) safely queued locally.`, "warning");
+        }
+      }
+    } catch (err) {
+      updateSyncBadgeUI({ ...syncStatus, is_syncing: false, online: false });
+      if (!silent) toast(err.message || "Sync failed — data kept safely local.", "warning");
+    }
   }
 
   function switchTab(tabId) {
@@ -281,6 +364,7 @@ window.App = (function () {
   }
 
   async function logout() {
+    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
     try { await API.post("/api/auth/logout", {}); } catch (_) {}
     API.setToken("");
     currentUser = null;
@@ -288,7 +372,7 @@ window.App = (function () {
     renderLoginPage();
   }
 
-  return { init, onUnauthorized, getUser, getSettings, setSettings, updateAcademicYear, switchTab, refreshBackupChip, downloadExcelBackup, logout };
+  return { init, onUnauthorized, getUser, getSettings, setSettings, updateAcademicYear, switchTab, refreshBackupChip, refreshSyncBadge, syncNow, downloadExcelBackup, logout };
 })();
 
 document.addEventListener("DOMContentLoaded", () => window.App.init());

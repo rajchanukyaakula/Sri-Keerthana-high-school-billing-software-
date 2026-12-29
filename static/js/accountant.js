@@ -5,7 +5,7 @@
    ========================================================================= */
 
 window.AccountantModule = (function () {
-  const { esc, fmtINR, fmtDate, fmtDateTime, todayISO, statusBadge, toast, showModal, icons } = window.Utils;
+  const { esc, fmtINR, fmtDate, fmtDateTime, todayISO, statusBadge, syncMiniBadge, toast, showModal, icons } = window.Utils;
 
   const TABS = [
     { id: "collect", label: "Collect Fee & Billing", icon: icons.receipt },
@@ -258,7 +258,7 @@ window.AccountantModule = (function () {
             <tbody>
               ${data.payments.map((p) => `
                 <tr>
-                  <td><span class="code-chip">${esc(p.receipt_no)}</span></td>
+                  <td><span class="code-chip">${esc(p.receipt_no)}</span>${syncMiniBadge(p.sync_status)}</td>
                   <td class="no-wrap">${esc(fmtDate(p.payment_date))}</td>
                   <td>${esc(p.academic_year)}</td>
                   <td>${esc(p.fee_type)}</td>
@@ -365,6 +365,7 @@ window.AccountantModule = (function () {
         });
         toast(`Payment saved! Receipt ${res.receipt_no} generated & Excel backup updated.`, "success", 4500);
         App.refreshBackupChip();
+        App.refreshSyncBadge();
         // Open dual receipt preview modal immediately with Print & PDF save buttons!
         showDualReceiptModal(res.payment, res.ledger, res.settings, res.pdf_url, res.pdf_saved_path);
         refreshFn(s.unique_code);
@@ -458,7 +459,7 @@ window.AccountantModule = (function () {
               ${report.payments.map((p) => `
                 <tr>
                   <td>${esc((p.payment_time || "").slice(0, 5))}</td>
-                  <td><span class="code-chip">${esc(p.receipt_no)}</span></td>
+                  <td><span class="code-chip">${esc(p.receipt_no)}</span>${syncMiniBadge(p.sync_status)}</td>
                   <td>${esc(p.student_code)}</td>
                   <td><strong>${esc(p.student_name)}</strong></td>
                   <td class="no-wrap">${esc(p.class_name)}</td>
@@ -585,6 +586,7 @@ window.AccountantModule = (function () {
             if (st) st.follow_up_remarks = text;
             toast(`Remarks saved for ${btn.dataset.name}!`, "success");
             App.refreshBackupChip();
+            App.refreshSyncBadge();
           } catch (err) {
             toast(err.message, "error");
           } finally {

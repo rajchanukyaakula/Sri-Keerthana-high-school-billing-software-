@@ -183,5 +183,12 @@ window.Utils = (function () {
     sheet: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8M10 9H8"/></svg>`,
   };
 
-  return { esc, fmtINR, fmtRs, fmtDate, fmtDateTime, todayISO, amountInWords, statusBadge, toast, showModal, closeModal, confirmDialog, icons };
+  function syncMiniBadge(status) {
+    const isSynced = String(status || "").toUpperCase() === "SYNCED";
+    return isSynced
+      ? `<span class="sync-mini synced" title="Synced to Cloud">● Synced</span>`
+      : `<span class="sync-mini pending" title="Saved locally — waiting to sync to Cloud">◐ Pending</span>`;
+  }
+
+  return { esc, fmtINR, fmtRs, fmtDate, fmtDateTime, todayISO, amountInWords, statusBadge, syncMiniBadge, toast, showModal, closeModal, confirmDialog, icons };
 })();

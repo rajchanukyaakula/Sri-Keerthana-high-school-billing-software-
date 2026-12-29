@@ -1,0 +1,11 @@
+{
+  "name": "Sri Keerthana High School — Fee Billing",
+  "short_name": "SK Fees",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#1e40af",
+  "icons": [
+    { "src": "/assets/school-logo.jpg", "sizes": "192x192", "type": "image/jpeg" }
+  ]
+}
