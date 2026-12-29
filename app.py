@@ -1309,7 +1309,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 col = sum(float(s[f"term{tnum}_paid"]) for s in active_students)
                 disc = sum(float(s[f"term{tnum}_discount"]) for s in active_students)
                 rem = sum(float(s[f"term{tnum}_remaining"]) for s in active_students)
-                pct = round(min(100.0, ((col + disc) / exp) * 100.0), 1) if exp > 0.009 else 100.0
+                # Use (expected - remaining) so an overpayment/over-discount on one student
+                # never artificially inflates the whole school's Term N settled %.
+                effective_settled = max(0.0, exp - rem)
+                pct = round(min(100.0, (effective_settled / exp) * 100.0), 1) if exp > 0.009 else 100.0
                 col_pct = round(min(100.0, (col / exp) * 100.0), 1) if exp > 0.009 else 100.0
                 term_summary.append({
                     "term": tnum,
