@@ -308,10 +308,10 @@ window.PrintTemplates = (function () {
       `;
     });
 
-    // Pack 3 compact Hall Tickets per A4 page
+    // Pack 4 compact Hall Tickets per A4 page
     const pages = [];
-    for (let i = 0; i < cards.length; i += 3) {
-      const slice = cards.slice(i, i + 3);
+    for (let i = 0; i < cards.length; i += 4) {
+      const slice = cards.slice(i, i + 4);
       pages.push(`<div class="ht-page">${slice.join(`<div class="ht-cut-line">Cut Here</div>`)}</div>`);
     }
     printHtml(pages.join(""));
