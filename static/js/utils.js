@@ -93,8 +93,8 @@ window.Utils = (function () {
   function statusBadge(status) {
     const s = String(status || "").toLowerCase();
     if (s === "paid" || s === "active") return `<span class="badge badge-green">${esc(status)}</span>`;
-    if (s === "pending" || s === "voided" || s === "removed") return `<span class="badge badge-red">${esc(status)}</span>`;
-    if (s === "partial" || s === "recovered") return `<span class="badge badge-amber">${esc(status)}</span>`;
+    if (s === "pending" || s === "voided" || s === "removed" || s === "dropout") return `<span class="badge badge-red">${esc(status)}</span>`;
+    if (s === "partial" || s === "recovered" || s === "long absent") return `<span class="badge badge-amber">${esc(status)}</span>`;
     if (s === "graduated") return `<span class="badge badge-blue">${esc(status)}</span>`;
     return `<span class="badge badge-slate">${esc(status)}</span>`;
   }

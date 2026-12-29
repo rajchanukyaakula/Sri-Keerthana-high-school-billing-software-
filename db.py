@@ -367,6 +367,7 @@ def _migrate_existing_schema(conn: sqlite3.Connection):
     _ensure_column(conn, "students", "concession_transport", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "students", "concession_reason", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "students", "concession_status", "TEXT NOT NULL DEFAULT 'None'")
+    _ensure_column(conn, "students", "exit_type", "TEXT NOT NULL DEFAULT ''")
 
     # Backfill term1/2/3 fees on existing classes that still have 0
     classes = conn.execute("SELECT id, sort_order, tuition_fee, term1_fee, term2_fee, term3_fee FROM classes").fetchall()
@@ -755,6 +756,8 @@ def compute_student_ledger_row(conn: sqlite3.Connection, student_row: sqlite3.Ro
             "concession_transport": conc_transport,
             "concession_reason": d.get("concession_reason") or "",
             "concession_status": d.get("concession_status") or "None",
+            "exit_type": d.get("exit_type") or "",
+            "display_status": (d.get("exit_type") or "Removed") if d.get("status") == "Removed" else d.get("status"),
             "aadhar_number": d.get("aadhar_number") or "",
             "admission_number": d.get("admission_number") or "",
             "bus_route_name": d.get("bus_route_name") or "None",
@@ -775,7 +778,11 @@ def fetch_students_with_ledger(conn: sqlite3.Connection, status_filter: str = "A
         LEFT JOIN bus_routes b ON b.id = s.bus_route_id
     """
     params = []
-    if status_filter and status_filter != "All":
+    if status_filter == "Dropout":
+        query += " WHERE s.status = 'Removed' AND s.exit_type = 'Dropout'"
+    elif status_filter == "Long Absent":
+        query += " WHERE s.status = 'Removed' AND s.exit_type = 'Long Absent'"
+    elif status_filter and status_filter != "All":
         query += " WHERE s.status = ?"
         params.append(status_filter)
     query += " ORDER BY c.sort_order ASC, s.unique_code ASC"

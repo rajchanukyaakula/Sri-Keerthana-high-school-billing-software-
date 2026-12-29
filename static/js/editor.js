@@ -8,7 +8,7 @@ window.EditorModule = (function () {
 
   const TABS = [
     { id: "add", label: "Add New Student", icon: icons.userPlus },
-    { id: "manage", label: "Manage / Remove Students", icon: icons.users },
+    { id: "manage", label: "Manage Students", icon: icons.users },
     { id: "subjects", label: "Subjects & Exams", icon: icons.sheet },
     { id: "halltickets", label: "Hall Tickets", icon: icons.receipt },
   ];
@@ -262,8 +262,8 @@ window.EditorModule = (function () {
         <div class="dash-header-left">
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
           <div>
-            <h2>Manage / Remove Students</h2>
-            <p>Search, edit Aadhar/Admission details, request concession, or archive removed students.</p>
+            <h2>Manage Students</h2>
+            <p>Edit details, request concession, mark <strong>Dropout</strong> (took TC/all certificates), or mark <strong>Long Absent</strong> (not attending, certificates not taken).</p>
           </div>
         </div>
         <div class="dash-actions">
@@ -276,7 +276,9 @@ window.EditorModule = (function () {
           <div class="filter-bar" style="width:100%;">
             <select id="ed-status" class="form-control">
               <option value="Active">Active Students</option>
-              <option value="Removed">Archived / Removed</option>
+              <option value="Dropout">Dropout (TC / Certificates Issued)</option>
+              <option value="Long Absent">Long Absent (Certificates Not Taken)</option>
+              <option value="Removed">All Left / Absent (Dropout + Long Absent)</option>
               <option value="Graduated">Graduated</option>
               <option value="All">All Records</option>
             </select>
@@ -336,12 +338,13 @@ window.EditorModule = (function () {
                   <td class="no-wrap">${esc(s.class_name)}</td>
                   <td>${esc(s.bus_route_name)}</td>
                   <td class="center">${concHtml}</td>
-                  <td class="center">${statusBadge(s.status)}</td>
+                  <td class="center">${statusBadge(s.display_status || s.status)}</td>
                   <td class="no-wrap">
                     <button class="btn btn-sm btn-outline btn-edit-st" data-id="${s.id}">Edit</button>
                     ${s.status === "Active" ? `<button class="btn btn-sm btn-soft-primary btn-conc-st" data-id="${s.id}" data-name="${esc(s.student_name)}">Concession</button>` : ""}
                     ${s.status === "Active"
-                      ? `<button class="btn btn-sm btn-soft-danger btn-rem-st" data-id="${s.id}" data-name="${esc(s.student_name)}" data-code="${esc(s.unique_code)}">Remove</button>`
+                      ? `<button class="btn btn-sm btn-soft-danger btn-dropout-st" data-id="${s.id}" data-name="${esc(s.student_name)}" data-code="${esc(s.unique_code)}" title="Student took TC & all certificates">Dropout</button>
+                         <button class="btn btn-sm btn-warning btn-absent-st" style="background:var(--amber-bg);color:var(--amber-text);border:1px solid #fde68a;" data-id="${s.id}" data-name="${esc(s.student_name)}" data-code="${esc(s.unique_code)}" title="Student not attending school; certificates NOT taken">Long Absent</button>`
                       : `<button class="btn btn-sm btn-soft-primary btn-res-st" data-id="${s.id}" data-name="${esc(s.student_name)}">Restore</button>`
                     }
                   </td>
@@ -392,15 +395,38 @@ window.EditorModule = (function () {
         };
       });
 
-      container.querySelectorAll(".btn-rem-st").forEach((btn) => {
+      container.querySelectorAll(".btn-dropout-st").forEach((btn) => {
         btn.onclick = () => {
           confirmDialog({
-            title: "Remove / Archive Student?",
-            messageHtml: `Archive <strong>${esc(btn.dataset.name)}</strong> (${esc(btn.dataset.code)})? Past payment records remain safe.`,
-            confirmText: "Yes, Remove & Archive",
+            title: "Mark as Dropout (TC / Certificates Issued)?",
+            messageHtml: `Mark <strong>${esc(btn.dataset.name)}</strong> (${esc(btn.dataset.code)}) as <strong>Dropout</strong>?<br/><br/>Use this only when the student has <strong>taken all certificates / TC</strong> and left the school. Past payment records stay safely archived.`,
+            confirmText: "Yes, Mark Dropout",
+            confirmClass: "btn-danger",
             onConfirm: async () => {
-              await API.post(`/api/students/${btn.dataset.id}/remove`, { reason: "Removed by Editor" });
-              toast("Student archived safely.", "success");
+              await API.post(`/api/students/${btn.dataset.id}/remove`, {
+                exit_type: "Dropout",
+                reason: "Student took all certificates (TC issued)",
+              });
+              toast(`${btn.dataset.name} marked as Dropout.`, "success");
+              loadTable();
+            },
+          });
+        };
+      });
+
+      container.querySelectorAll(".btn-absent-st").forEach((btn) => {
+        btn.onclick = () => {
+          confirmDialog({
+            title: "Mark as Long Absent (Certificates Pending)?",
+            messageHtml: `Mark <strong>${esc(btn.dataset.name)}</strong> (${esc(btn.dataset.code)}) as <strong>Long Absent</strong>?<br/><br/>Use this when the student is <strong>not coming to school</strong>, but has <strong>NOT yet taken certificates / TC</strong>. Past payment records stay safely archived.`,
+            confirmText: "Yes, Mark Long Absent",
+            confirmClass: "btn-warning",
+            onConfirm: async () => {
+              await API.post(`/api/students/${btn.dataset.id}/remove`, {
+                exit_type: "Long Absent",
+                reason: "Not attending school (certificates not collected)",
+              });
+              toast(`${btn.dataset.name} marked as Long Absent.`, "success");
               loadTable();
             },
           });

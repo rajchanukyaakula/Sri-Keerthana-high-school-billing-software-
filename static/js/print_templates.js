@@ -279,27 +279,24 @@ window.PrintTemplates = (function () {
             </div>
           </div>
 
-          <div class="ht-meta-wrap">
-            <div class="ht-meta-grid">
-              <div><strong>Student Name:</strong> ${esc(t.student_name)}</div>
-              <div><strong>Unique Code:</strong> ${esc(t.unique_code)}</div>
-              <div><strong>Parent Name:</strong> ${esc(t.parent_name)}</div>
-              <div><strong>Admission No.:</strong> ${esc(t.admission_number || "—")}</div>
-              <div><strong>Class:</strong> ${esc(t.class_name)}</div>
-              <div><strong>Contact Phone:</strong> ${esc(t.phone)}</div>
-            </div>
-            <div class="ht-photo-box">Affix Student<br/>Passport<br/>Photo</div>
+          <div class="ht-meta-grid">
+            <div><strong>Student Name:</strong> ${esc(t.student_name)}</div>
+            <div><strong>Unique Code:</strong> ${esc(t.unique_code)}</div>
+            <div><strong>Class:</strong> ${esc(t.class_name)}</div>
+            <div><strong>Parent Name:</strong> ${esc(t.parent_name)}</div>
+            <div><strong>Admission No.:</strong> ${esc(t.admission_number || "—")}</div>
+            <div><strong>Phone:</strong> ${esc(t.phone)}</div>
           </div>
 
-          <table class="print-table">
+          <table class="print-table ht-table">
             <thead>
-              <tr><th style="width:32px;text-align:center;">#</th><th>Subject</th><th style="width:105px;">Date</th><th style="width:130px;">Time</th><th style="width:90px;">Invigilator Sig.</th></tr>
+              <tr><th style="width:26px;text-align:center;">#</th><th>Subject</th><th style="width:92px;">Date</th><th style="width:120px;">Time</th><th style="width:80px;">Invig. Sig.</th></tr>
             </thead>
             <tbody>${subRows}</tbody>
           </table>
 
           <div class="ht-rules">
-            <strong>Instructions:</strong> 1. Bring this Hall Ticket to every examination session. 2. Report to the exam hall 15 minutes before start time. 3. Maintain discipline; electronic gadgets are strictly prohibited.
+            <strong>Instructions:</strong> Bring this Hall Ticket to every exam. Report 15 min early. No electronic gadgets allowed.
           </div>
 
           <div class="ht-sigs">
@@ -311,10 +308,11 @@ window.PrintTemplates = (function () {
       `;
     });
 
-    // Pair 2 hall tickets per A4 page
+    // Pack 3 compact Hall Tickets per A4 page
     const pages = [];
-    for (let i = 0; i < cards.length; i += 2) {
-      pages.push(`<div class="ht-page">${cards[i]}${cards[i + 1] || ""}</div>`);
+    for (let i = 0; i < cards.length; i += 3) {
+      const slice = cards.slice(i, i + 3);
+      pages.push(`<div class="ht-page">${slice.join(`<div class="ht-cut-line">Cut Here</div>`)}</div>`);
     }
     printHtml(pages.join(""));
   }

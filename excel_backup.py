@@ -78,10 +78,10 @@ def _apply_status_badge(cell, status: str):
     if s in ("paid", "active"):
         cell.fill = PatternFill("solid", fgColor=GREEN_BG)
         cell.font = Font(name="Calibri", size=10, bold=True, color=GREEN_FG)
-    elif s in ("pending", "voided", "removed"):
+    elif s in ("pending", "voided", "removed", "dropout"):
         cell.fill = PatternFill("solid", fgColor=RED_BG)
         cell.font = Font(name="Calibri", size=10, bold=True, color=RED_FG)
-    elif s in ("partial", "recovered"):
+    elif s in ("partial", "recovered", "long absent"):
         cell.fill = PatternFill("solid", fgColor=AMBER_BG)
         cell.font = Font(name="Calibri", size=10, bold=True, color=AMBER_FG)
     else:
@@ -154,10 +154,11 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
             _style_header_row(ws1, 4, headers1)
 
             for idx, s in enumerate(all_students, start=5):
+                disp_status = s.get("display_status") or s["status"]
                 row_vals = [
                     s["unique_code"], s.get("admission_number", ""), s.get("aadhar_number", ""),
                     s["student_name"], s["parent_name"], s["class_name"], s["phone"],
-                    s["bus_route_name"], _concession_label(s), s["status"]
+                    s["bus_route_name"], _concession_label(s), disp_status
                 ]
                 ws1.row_dimensions[idx].height = 20
                 for c_idx, val in enumerate(row_vals, start=1):
@@ -167,7 +168,7 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
                     cell.alignment = Alignment(horizontal="center" if c_idx in (1, 2, 3, 6, 7, 9) else "left", vertical="center")
                     if idx % 2 == 0 and c_idx != 10:
                         cell.fill = PatternFill("solid", fgColor="F8FAFC")
-                _apply_status_badge(ws1.cell(row=idx, column=10), s["status"])
+                _apply_status_badge(ws1.cell(row=idx, column=10), disp_status)
 
             ws1.freeze_panes = "A5"
             ws1.auto_filter.ref = f"A4:J{max(4, 4 + len(all_students))}"

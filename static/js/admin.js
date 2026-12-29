@@ -233,7 +233,8 @@ window.AdminModule = (function () {
             <div class="flex-gap mb-2">
               <span class="badge badge-green">Active: ${ov.total_active_students}</span>
               <span class="badge badge-blue">Graduated: ${ov.graduated_count}</span>
-              <span class="badge badge-slate">Archived: ${ov.removed_count}</span>
+              <span class="badge badge-red">Dropout: ${ov.dropout_count || 0}</span>
+              <span class="badge badge-amber">Long Absent: ${ov.long_absent_count || 0}</span>
             </div>
           </div>
         </div>
@@ -601,9 +602,9 @@ window.AdminModule = (function () {
           <thead>
             <tr>
               <th>Code</th><th>Student Name</th><th>Class</th><th>Parent &amp; Phone</th>
-              <th class="num">Total Fee</th><th class="num">Paid</th><th class="num">Discount</th>
-              <th class="num">Remaining</th><th style="min-width:120px;">Paid %</th>
-              <th class="center">T1 / T2 / T3 %</th><th class="center">Status</th>
+              <th class="num">Total Year Fee</th><th class="num">Paid</th><th class="num">Discount</th>
+              <th class="num">Remaining</th><th style="min-width:110px;">Paid %</th>
+              <th style="min-width:195px;">Term-Wise Paid / Fee</th><th class="center">Status</th>
             </tr>
           </thead>
           <tbody>
@@ -617,7 +618,7 @@ window.AdminModule = (function () {
                 </td>
                 <td class="no-wrap">${esc(s.class_name)}</td>
                 <td>${esc(s.parent_name)}<div class="form-hint">${esc(s.phone)}</div></td>
-                <td class="num">${esc(fmtINR(s.gross_total_fee))}</td>
+                <td class="num"><strong>${esc(fmtINR(s.gross_total_fee))}</strong>${s.transport_fee_annual > 0 ? `<div class="form-hint">Tuit ${esc(fmtINR(s.tuition_fee_annual))} + Bus ${esc(fmtINR(s.transport_fee_annual))}</div>` : ""}</td>
                 <td class="num text-green">${esc(fmtINR(s.total_paid))}</td>
                 <td class="num text-amber">${esc(fmtINR(s.discount_given))}</td>
                 <td class="num ${s.remaining_balance > 0 ? "text-red" : "text-green"}">${esc(fmtINR(s.remaining_balance))}</td>
@@ -627,10 +628,10 @@ window.AdminModule = (function () {
                   </div>
                   <div class="progress-track"><div class="progress-fill" style="width:${s.paid_pct}%"></div></div>
                 </td>
-                <td class="center no-wrap" style="font-size:11px;">
-                  <span class="pct-pill-mini ${pctBadgeClass(s.term1_pct)}">${s.term1_pct}%</span>
-                  <span class="pct-pill-mini ${pctBadgeClass(s.term2_pct)}">${s.term2_pct}%</span>
-                  <span class="pct-pill-mini ${pctBadgeClass(s.term3_pct)}">${s.term3_pct}%</span>
+                <td style="font-size:11.5px;line-height:1.45;white-space:nowrap;">
+                  <div><span class="pct-pill-mini ${pctBadgeClass(s.term1_pct)}">T1</span> <strong>${esc(fmtINR(s.term1_paid + s.term1_discount))}</strong> / ${esc(fmtINR(s.term1_due))} <span class="form-hint">(${s.term1_pct}%)</span></div>
+                  <div style="margin-top:2px;"><span class="pct-pill-mini ${pctBadgeClass(s.term2_pct)}">T2</span> <strong>${esc(fmtINR(s.term2_paid + s.term2_discount))}</strong> / ${esc(fmtINR(s.term2_due))} <span class="form-hint">(${s.term2_pct}%)</span></div>
+                  <div style="margin-top:2px;"><span class="pct-pill-mini ${pctBadgeClass(s.term3_pct)}">T3</span> <strong>${esc(fmtINR(s.term3_paid + s.term3_discount))}</strong> / ${esc(fmtINR(s.term3_due))} <span class="form-hint">(${s.term3_pct}%)</span></div>
                 </td>
                 <td class="center">${statusBadge(s.fee_status)}</td>
               </tr>

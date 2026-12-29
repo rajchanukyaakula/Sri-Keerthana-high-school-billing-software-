@@ -824,19 +824,28 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_error("Student not found.", 404)
                 return
             ts = db.now_iso()
+            exit_type = (body.get("exit_type") or "Dropout").strip()
+            if exit_type not in ("Dropout", "Long Absent"):
+                exit_type = "Dropout"
+            default_reason = (
+                "Student took all certificates (TC issued)"
+                if exit_type == "Dropout"
+                else "Not attending school (certificates not collected)"
+            )
+            reason = (body.get("reason") or default_reason).strip()
             with db._db_lock:
                 conn.execute(
-                    "UPDATE students SET status='Removed', removed_at=?, updated_at=? WHERE id=?",
-                    (ts, ts, sid),
+                    "UPDATE students SET status='Removed', exit_type=?, removed_at=?, updated_at=? WHERE id=?",
+                    (exit_type, ts, ts, sid),
                 )
                 db.log_audit(
-                    conn, "REMOVE_STUDENT", "student", sid, existing["unique_code"],
-                    {"status": existing["status"]}, {"status": "Removed"},
-                    body.get("reason") or "Archived by staff", user
+                    conn, f"MARK_{exit_type.upper().replace(' ', '_')}", "student", sid, existing["unique_code"],
+                    {"status": existing["status"]}, {"status": "Removed", "exit_type": exit_type},
+                    reason, user
                 )
                 conn.commit()
             _trigger_backup()
-            self._send_json({"ok": True})
+            self._send_json({"ok": True, "exit_type": exit_type})
             return
 
         m = re.match(r"^/api/students/(\d+)/restore$", path)
@@ -859,7 +868,7 @@ class AppHandler(BaseHTTPRequestHandler):
             with db._db_lock:
                 conn.execute(
                     """
-                    UPDATE students SET status='Active', removed_at=NULL, academic_year=?,
+                    UPDATE students SET status='Active', exit_type='', removed_at=NULL, academic_year=?,
                     tuition_fee_annual=?, transport_fee_annual=?, updated_at=? WHERE id=?
                     """,
                     (year, float(cls["tuition_fee"]) if cls else existing["tuition_fee_annual"], rt_fee, db.now_iso(), sid),
@@ -1339,6 +1348,8 @@ class AppHandler(BaseHTTPRequestHandler):
             active_term = int(settings.get("active_term", "1") or 1)
 
             removed_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Removed'").fetchone()[0]
+            dropout_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Removed' AND exit_type='Dropout'").fetchone()[0]
+            long_absent_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Removed' AND exit_type='Long Absent'").fetchone()[0]
             graduated_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Graduated'").fetchone()[0]
             promotions = [dict(r) for r in conn.execute("SELECT * FROM promotions ORDER BY id DESC LIMIT 10").fetchall()]
 
@@ -1348,6 +1359,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "next_suggested_year": _next_academic_year(year),
                 "total_active_students": len(active_students),
                 "removed_count": removed_count,
+                "dropout_count": dropout_count,
+                "long_absent_count": long_absent_count,
                 "graduated_count": graduated_count,
                 "total_tuition_due": total_tuition_due,
                 "total_transport_due": total_transport_due,
