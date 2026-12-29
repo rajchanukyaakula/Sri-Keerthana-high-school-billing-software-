@@ -1,6 +1,8 @@
 """
 Sri Keerthana High School — Fee Billing & Management System
 Database layer (SQLite with WAL mode for crash safety & persistence).
+Supports 3-Term Fee Waterfall, Percentage Brackets, Aadhar/Admission No.,
+Concession Approvals, Class-Wise Subjects, Exams & Hall Ticket Exceptions.
 """
 
 import hashlib
@@ -8,36 +10,37 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timedelta
 
-import sys
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
-    # Inside macOS .app bundle Contents/MacOS -> place data beside the .app bundle
     if BASE_DIR.endswith(".app/Contents/MacOS"):
         BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 DATA_DIR = os.path.join(BASE_DIR, "data")
 DB_PATH = os.path.join(DATA_DIR, "school_fees.db")
 
 _db_lock = threading.RLock()
 
+# (sort_order, name, term1_fee, term2_fee, term3_fee)
 CLASSES_SEED = [
-    (1, "Nursery", 12000),
-    (2, "LKG", 13500),
-    (3, "UKG", 14500),
-    (4, "1st Class", 16000),
-    (5, "2nd Class", 17000),
-    (6, "3rd Class", 18000),
-    (7, "4th Class", 19000),
-    (8, "5th Class", 20500),
-    (9, "6th Class", 22000),
-    (10, "7th Class", 24000),
-    (11, "8th Class", 26000),
-    (12, "9th Class", 28000),
-    (13, "10th Class", 32000),
+    (1, "Nursery", 5500, 4000, 2500),       # 12,000
+    (2, "LKG", 6000, 4500, 3000),           # 13,500
+    (3, "UKG", 6500, 5000, 3000),           # 14,500
+    (4, "1st Class", 7000, 5500, 3500),     # 16,000
+    (5, "2nd Class", 7500, 5500, 4000),     # 17,000
+    (6, "3rd Class", 8000, 6000, 4000),     # 18,000 (matches user's exact example!)
+    (7, "4th Class", 8500, 6500, 4000),     # 19,000
+    (8, "5th Class", 9000, 7000, 4500),     # 20,500
+    (9, "6th Class", 10000, 7000, 5000),    # 22,000
+    (10, "7th Class", 10500, 8000, 5500),   # 24,000
+    (11, "8th Class", 11500, 8500, 6000),   # 26,000
+    (12, "9th Class", 12500, 9500, 6000),   # 28,000
+    (13, "10th Class", 14000, 11000, 7000), # 32,000
 ]
 
 BUS_ROUTES_SEED = [
@@ -46,6 +49,33 @@ BUS_ROUTES_SEED = [
     ("Route 3 - Chagalamarri", 9000),
     ("Route 4 - Sirvel / Ahobilam Rd", 10500),
 ]
+
+DEFAULT_SUBJECTS_BY_ORDER = {
+    1: ["English", "Telugu", "Mathematics", "Rhymes & Drawing"],
+    2: ["English", "Telugu", "Mathematics", "EVS / Drawing"],
+    3: ["English", "Telugu", "Hindi", "Mathematics", "EVS"],
+    4: ["Telugu", "Hindi", "English", "Mathematics", "EVS"],
+    5: ["Telugu", "Hindi", "English", "Mathematics", "EVS"],
+    6: ["Telugu", "Hindi", "English", "Mathematics", "Science", "Social Studies"],
+    7: ["Telugu", "Hindi", "English", "Mathematics", "Science", "Social Studies"],
+    8: ["Telugu", "Hindi", "English", "Mathematics", "Science", "Social Studies"],
+    9: ["Telugu", "Hindi", "English", "Mathematics", "General Science", "Social Studies"],
+    10: ["Telugu", "Hindi", "English", "Mathematics", "General Science", "Social Studies"],
+    11: ["Telugu", "Hindi", "English", "Mathematics", "Physical Science", "Biological Science", "Social Studies"],
+    12: ["Telugu", "Hindi", "English", "Mathematics", "Physical Science", "Biological Science", "Social Studies"],
+    13: ["Telugu", "Hindi", "English", "Mathematics", "Physical Science", "Biological Science", "Social Studies"],
+}
+
+
+def split_fee_into_terms(total: float) -> tuple[float, float, float]:
+    """Splits an existing annual fee into ~45% / 33% / 22% rounded cleanly to nearest 500."""
+    t = max(0.0, float(total or 0))
+    if t == 0:
+        return (0.0, 0.0, 0.0)
+    t1 = round((t * 0.45) / 500.0) * 500.0
+    t2 = round((t * 0.33) / 500.0) * 500.0
+    t3 = max(0.0, t - t1 - t2)
+    return (t1, t2, t3)
 
 
 def now_local():
@@ -89,6 +119,16 @@ def get_conn():
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str):
+    if col not in _table_columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
 def init_db():
     with _db_lock:
         conn = get_conn()
@@ -122,7 +162,10 @@ def init_db():
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     sort_order INTEGER NOT NULL UNIQUE,
                     name TEXT NOT NULL UNIQUE,
-                    tuition_fee REAL NOT NULL DEFAULT 0
+                    tuition_fee REAL NOT NULL DEFAULT 0,
+                    term1_fee REAL NOT NULL DEFAULT 0,
+                    term2_fee REAL NOT NULL DEFAULT 0,
+                    term3_fee REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS bus_routes (
@@ -145,6 +188,12 @@ def init_db():
                     academic_year TEXT NOT NULL,
                     tuition_fee_annual REAL NOT NULL DEFAULT 0,
                     transport_fee_annual REAL NOT NULL DEFAULT 0,
+                    aadhar_number TEXT NOT NULL DEFAULT '',
+                    admission_number TEXT NOT NULL DEFAULT '',
+                    concession_tuition INTEGER NOT NULL DEFAULT 0,
+                    concession_transport INTEGER NOT NULL DEFAULT 0,
+                    concession_reason TEXT NOT NULL DEFAULT '',
+                    concession_status TEXT NOT NULL DEFAULT 'None',
                     follow_up_remarks TEXT NOT NULL DEFAULT '',
                     follow_up_updated_at TEXT,
                     created_at TEXT NOT NULL,
@@ -185,6 +234,69 @@ def init_db():
                     modified_at TEXT,
                     modify_note TEXT,
                     FOREIGN KEY (student_id) REFERENCES students(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS concession_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    student_id INTEGER NOT NULL,
+                    request_tuition INTEGER NOT NULL DEFAULT 0,
+                    request_transport INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Approved','Rejected')),
+                    requested_by TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    decided_by TEXT,
+                    decided_at TEXT,
+                    admin_note TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (student_id) REFERENCES students(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS subjects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    class_id INTEGER NOT NULL,
+                    subject_name TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS exams (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    term INTEGER NOT NULL CHECK(term IN (1, 2, 3)),
+                    academic_year TEXT NOT NULL,
+                    start_date TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS exam_schedules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    exam_id INTEGER NOT NULL,
+                    class_id INTEGER NOT NULL,
+                    subject_id INTEGER NOT NULL,
+                    exam_date TEXT NOT NULL DEFAULT '',
+                    exam_time TEXT NOT NULL DEFAULT '09:30 AM - 12:30 PM',
+                    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE,
+                    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE,
+                    FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS hall_ticket_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    student_id INTEGER NOT NULL,
+                    exam_id INTEGER NOT NULL,
+                    term INTEGER NOT NULL,
+                    term_paid_pct REAL NOT NULL DEFAULT 0,
+                    term_pending_amount REAL NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Approved','Rejected')),
+                    requested_by TEXT NOT NULL,
+                    requested_at TEXT NOT NULL,
+                    decided_by TEXT,
+                    decided_at TEXT,
+                    admin_note TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (student_id) REFERENCES students(id),
+                    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -236,29 +348,55 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_payments_receipt ON payments(receipt_no);
                 """
             )
+            _migrate_existing_schema(conn)
             conn.commit()
             _seed_if_empty(conn)
         finally:
             conn.close()
 
 
+def _migrate_existing_schema(conn: sqlite3.Connection):
+    """Safely upgrades an existing DB from v1 to v2 without losing any data."""
+    _ensure_column(conn, "classes", "term1_fee", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "classes", "term2_fee", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "classes", "term3_fee", "REAL NOT NULL DEFAULT 0")
+
+    _ensure_column(conn, "students", "aadhar_number", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "students", "admission_number", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "students", "concession_tuition", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "students", "concession_transport", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "students", "concession_reason", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "students", "concession_status", "TEXT NOT NULL DEFAULT 'None'")
+
+    # Backfill term1/2/3 fees on existing classes that still have 0
+    classes = conn.execute("SELECT id, sort_order, tuition_fee, term1_fee, term2_fee, term3_fee FROM classes").fetchall()
+    seed_by_order = {o: (t1, t2, t3) for o, _, t1, t2, t3 in CLASSES_SEED}
+    for c in classes:
+        if (c["term1_fee"] + c["term2_fee"] + c["term3_fee"]) <= 0 and c["tuition_fee"] > 0:
+            if c["sort_order"] in seed_by_order and sum(seed_by_order[c["sort_order"]]) == float(c["tuition_fee"]):
+                t1, t2, t3 = seed_by_order[c["sort_order"]]
+            else:
+                t1, t2, t3 = split_fee_into_terms(c["tuition_fee"])
+            conn.execute(
+                "UPDATE classes SET term1_fee=?, term2_fee=?, term3_fee=? WHERE id=?",
+                (t1, t2, t3, c["id"]),
+            )
+
+
 def _seed_if_empty(conn: sqlite3.Connection):
-    # Settings defaults
     defaults = {
         "school_name": "Sri Keerthana High School",
         "school_subtitle": "English Medium • Knowledge Is Power",
         "school_address": "Allagadda, Nandyal District, Andhra Pradesh - 518543",
         "school_phone": "08519-220456 / +91 98480 12345",
         "academic_year": "2026-27",
+        "active_term": "1",
         "next_receipt_seq": "1",
         "last_backup_at": "",
     }
     for k, v in defaults.items():
-        conn.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
-        )
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
 
-    # Users (4 distinct accounts)
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         ts = now_iso()
         users = [
@@ -272,14 +410,12 @@ def _seed_if_empty(conn: sqlite3.Connection):
             users,
         )
 
-    # Classes
     if conn.execute("SELECT COUNT(*) FROM classes").fetchone()[0] == 0:
         conn.executemany(
-            "INSERT INTO classes (sort_order, name, tuition_fee) VALUES (?,?,?)",
-            CLASSES_SEED,
+            "INSERT INTO classes (sort_order, name, tuition_fee, term1_fee, term2_fee, term3_fee) VALUES (?,?,?,?,?,?)",
+            [(o, n, t1 + t2 + t3, t1, t2, t3) for o, n, t1, t2, t3 in CLASSES_SEED],
         )
 
-    # Bus routes
     if conn.execute("SELECT COUNT(*) FROM bus_routes").fetchone()[0] == 0:
         ts = now_iso()
         conn.executemany(
@@ -287,7 +423,29 @@ def _seed_if_empty(conn: sqlite3.Connection):
             [(name, fee, ts) for name, fee in BUS_ROUTES_SEED],
         )
 
-    # Sample Students & Payments (only when DB is brand new)
+    # Seed class-wise subjects if empty
+    if conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0] == 0:
+        cls_rows = conn.execute("SELECT id, sort_order FROM classes ORDER BY sort_order").fetchall()
+        for cr in cls_rows:
+            sub_list = DEFAULT_SUBJECTS_BY_ORDER.get(cr["sort_order"], ["English", "Telugu", "Mathematics", "Science"])
+            for idx, sname in enumerate(sub_list, start=1):
+                conn.execute(
+                    "INSERT INTO subjects (class_id, subject_name, sort_order) VALUES (?,?,?)",
+                    (cr["id"], sname, idx),
+                )
+
+    # Seed a sample exam if empty
+    if conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0] == 0:
+        year = get_setting(conn, "academic_year", "2026-27")
+        conn.execute(
+            "INSERT INTO exams (name, term, academic_year, start_date, created_by, created_at) VALUES (?,?,?,?,?,?)",
+            ("Formative Assessment 1 (FA-1)", 1, year, today_str(), "editor", now_iso()),
+        )
+        conn.execute(
+            "INSERT INTO exams (name, term, academic_year, start_date, created_by, created_at) VALUES (?,?,?,?,?,?)",
+            ("Summative Assessment 1 (SA-1)", 2, year, "", "editor", now_iso()),
+        )
+
     if conn.execute("SELECT COUNT(*) FROM students").fetchone()[0] == 0:
         _seed_sample_data(conn)
 
@@ -316,24 +474,24 @@ def _seed_sample_data(conn: sqlite3.Connection):
     r4 = "Route 4 - Sirvel / Ahobilam Rd"
 
     sample_students = [
-        ("SK-101", "K. Sai Charan", "K. Venkateswarlu", "Nursery", "9848011101", r1, ""),
-        ("SK-102", "M. Harshitha", "M. Srinivasulu", "LKG", "9848011102", r2, "Parent promised to pay balance next Friday."),
-        ("SK-103", "P. Karthik Reddy", "P. Rami Reddy", "UKG", "9848011103", None, ""),
-        ("SK-104", "S. Lakshmi Priya", "S. Narayana", "1st Class", "9848011104", r1, ""),
-        ("SK-105", "B. Varun Tej", "B. Subbaiah", "2nd Class", "9848011105", r3, "Called on Monday - requested 10 days time."),
-        ("SK-106", "T. Ananya", "T. Ramesh Babu", "3rd Class", "9848011106", None, ""),
-        ("SK-107", "R. Mahesh", "R. Prasad", "4th Class", "9848011107", r2, ""),
-        ("SK-108", "G. Sneha Latha", "G. Krishna Murthy", "5th Class", "9848011108", r4, "Not reachable. Try evening after 6 PM."),
-        ("SK-109", "N. Rohith", "N. Sudhakar", "6th Class", "9848011109", r1, ""),
-        ("SK-110", "D. Kavya Sri", "D. Mallikarjuna", "7th Class", "9848011110", r3, ""),
-        ("SK-111", "V. Pranav", "V. Nagaraju", "8th Class", "9848011111", None, "Will clear full fee on salary date (5th)."),
-        ("SK-112", "Y. Bhavani", "Y. Chandrasekhar", "9th Class", "9848011112", r4, ""),
-        ("SK-113", "C. Abhinav", "C. Ravi Kumar", "10th Class", "9848011113", r2, ""),
-        ("SK-114", "J. Meghana", "J. Rajasekhar", "10th Class", "9848011114", None, "Board exam student - follow up with father."),
+        ("SK-101", "K. Sai Charan", "K. Venkateswarlu", "Nursery", "9848011101", r1, "ADM-2601", "2345 6789 0101", ""),
+        ("SK-102", "M. Harshitha", "M. Srinivasulu", "LKG", "9848011102", r2, "ADM-2602", "2345 6789 0102", "Parent promised to pay balance next Friday."),
+        ("SK-103", "P. Karthik Reddy", "P. Rami Reddy", "UKG", "9848011103", None, "ADM-2603", "2345 6789 0103", ""),
+        ("SK-104", "S. Lakshmi Priya", "S. Narayana", "1st Class", "9848011104", r1, "ADM-2604", "2345 6789 0104", ""),
+        ("SK-105", "B. Varun Tej", "B. Subbaiah", "2nd Class", "9848011105", r3, "ADM-2605", "2345 6789 0105", "Called on Monday - requested 10 days time."),
+        ("SK-106", "T. Ananya", "T. Ramesh Babu", "3rd Class", "9848011106", None, "ADM-2606", "2345 6789 0106", ""),
+        ("SK-107", "R. Mahesh", "R. Prasad", "4th Class", "9848011107", r2, "ADM-2607", "2345 6789 0107", ""),
+        ("SK-108", "G. Sneha Latha", "G. Krishna Murthy", "5th Class", "9848011108", r4, "ADM-2608", "2345 6789 0108", "Not reachable. Try evening after 6 PM."),
+        ("SK-109", "N. Rohith", "N. Sudhakar", "6th Class", "9848011109", r1, "ADM-2609", "2345 6789 0109", ""),
+        ("SK-110", "D. Kavya Sri", "D. Mallikarjuna", "7th Class", "9848011110", r3, "ADM-2610", "2345 6789 0110", ""),
+        ("SK-111", "V. Pranav", "V. Nagaraju", "8th Class", "9848011111", None, "ADM-2611", "2345 6789 0111", "Will clear full fee on salary date (5th)."),
+        ("SK-112", "Y. Bhavani", "Y. Chandrasekhar", "9th Class", "9848011112", r4, "ADM-2612", "2345 6789 0112", ""),
+        ("SK-113", "C. Abhinav", "C. Ravi Kumar", "10th Class", "9848011113", r2, "ADM-2613", "2345 6789 0113", ""),
+        ("SK-114", "J. Meghana", "J. Rajasekhar", "10th Class", "9848011114", None, "ADM-2614", "2345 6789 0114", "Board exam student - follow up with father."),
     ]
 
     student_ids = {}
-    for code, sname, pname, cname, phone, rname, remark in sample_students:
+    for code, sname, pname, cname, phone, rname, adm, aadhar, remark in sample_students:
         cid, tfee = class_map[cname]
         if rname:
             rid, rfee = route_map[rname]
@@ -343,11 +501,11 @@ def _seed_sample_data(conn: sqlite3.Connection):
             """
             INSERT INTO students
             (unique_code, student_name, parent_name, class_id, phone, bus_route_id, status,
-             academic_year, tuition_fee_annual, transport_fee_annual, follow_up_remarks,
-             follow_up_updated_at, created_at, updated_at)
-            VALUES (?,?,?,?,?,?, 'Active', ?, ?, ?, ?, ?, ?, ?)
+             academic_year, tuition_fee_annual, transport_fee_annual, admission_number, aadhar_number,
+             follow_up_remarks, follow_up_updated_at, created_at, updated_at)
+            VALUES (?,?,?,?,?,?, 'Active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (code, sname, pname, cid, phone, rid, year, tfee, rfee, remark, ts if remark else None, ts, ts),
+            (code, sname, pname, cid, phone, rid, year, tfee, rfee, adm, aadhar, remark, ts if remark else None, ts, ts),
         )
         student_ids[code] = (cur.lastrowid, sname, pname, cname, rname or "None", tfee, rfee)
 
@@ -355,12 +513,10 @@ def _seed_sample_data(conn: sqlite3.Connection):
     acc2 = conn.execute("SELECT id, username, display_name FROM users WHERE username='accountant2'").fetchone()
 
     sample_payments = [
-        # Fully paid
         ("SK-101", "Both", 12000, 5000, 0, "", "UPI", "UPI6123987612", today, "09:42:15", acc1, "Annual Fee 2026-27"),
         ("SK-104", "Both", 15500, 5000, 500, "Sibling concession", "Cash", "", today, "10:15:30", acc2, "Annual Fee 2026-27"),
         ("SK-107", "Both", 19000, 7500, 0, "", "Bank Transfer", "NEFT8823110", yesterday, "11:20:00", acc1, "Annual Fee 2026-27"),
         ("SK-110", "Both", 23000, 9000, 1000, "Merit scholarship", "UPI", "UPI5566778899", last_week, "14:05:10", acc2, "Annual Fee 2026-27"),
-        # Partial
         ("SK-102", "Tuition Fee", 7000, 0, 0, "", "Cash", "", today, "10:48:22", acc1, "Term 1"),
         ("SK-105", "Both", 8000, 4000, 0, "", "UPI", "UPI4411223344", yesterday, "15:12:40", acc2, "Term 1"),
         ("SK-109", "Tuition Fee", 12000, 0, 0, "", "Cheque", "CHQ-204912", last_week, "12:30:00", acc1, "Term 1"),
@@ -433,35 +589,144 @@ def log_audit(conn, action, entity_type, entity_id, entity_ref, old_value, new_v
     )
 
 
+def allocate_terms_waterfall(t1_due: float, t2_due: float, t3_due: float, payments: list) -> dict:
+    """
+    Waterfall allocation:
+      Every payment's tuition_paid fills Term 1 first, then overflow goes to Term 2, then Term 3.
+      Every payment's discount_amount then fills remaining unpaid due in Term 1 -> Term 2 -> Term 3.
+    """
+    rem_dues = [max(0.0, t1_due), max(0.0, t2_due), max(0.0, t3_due)]
+    term_paid = [0.0, 0.0, 0.0]
+    term_disc = [0.0, 0.0, 0.0]
+    transport_paid_total = 0.0
+
+    for p in payments:
+        t_left = max(0.0, float(p["tuition_paid"] or 0))
+        d_left = max(0.0, float(p["discount_amount"] or 0))
+        transport_paid_total += max(0.0, float(p["transport_paid"] or 0))
+
+        # 1) Apply tuition_paid across terms 1 -> 2 -> 3
+        for idx in range(3):
+            if t_left <= 0:
+                break
+            take = min(t_left, rem_dues[idx])
+            term_paid[idx] += take
+            rem_dues[idx] -= take
+            t_left -= take
+        # Any tuition overpayment lands on term 3 so totals always reconcile
+        if t_left > 0:
+            term_paid[2] += t_left
+
+        # 2) Apply discount across remaining term dues 1 -> 2 -> 3
+        for idx in range(3):
+            if d_left <= 0:
+                break
+            take = min(d_left, rem_dues[idx])
+            term_disc[idx] += take
+            rem_dues[idx] -= take
+            d_left -= take
+        if d_left > 0:
+            term_disc[2] += d_left
+
+    def pct(settled: float, due: float) -> float:
+        if due <= 0.009:
+            return 100.0
+        return round(min(100.0, (settled / due) * 100.0), 1)
+
+    t1_s = term_paid[0] + term_disc[0]
+    t2_s = term_paid[1] + term_disc[1]
+    t3_s = term_paid[2] + term_disc[2]
+
+    return {
+        "term1_due": round(t1_due, 2),
+        "term1_paid": round(term_paid[0], 2),
+        "term1_discount": round(term_disc[0], 2),
+        "term1_remaining": round(max(0.0, t1_due - t1_s), 2),
+        "term1_pct": pct(t1_s, t1_due),
+
+        "term2_due": round(t2_due, 2),
+        "term2_paid": round(term_paid[1], 2),
+        "term2_discount": round(term_disc[1], 2),
+        "term2_remaining": round(max(0.0, t2_due - t2_s), 2),
+        "term2_pct": pct(t2_s, t2_due),
+
+        "term3_due": round(t3_due, 2),
+        "term3_paid": round(term_paid[2], 2),
+        "term3_discount": round(term_disc[2], 2),
+        "term3_remaining": round(max(0.0, t3_due - t3_s), 2),
+        "term3_pct": pct(t3_s, t3_due),
+
+        "transport_paid_calc": round(transport_paid_total, 2),
+    }
+
+
+def compute_bracket(pct: float) -> str:
+    if pct < 25.0:
+        return "below_25"
+    if pct < 50.0:
+        return "25_50"
+    if pct < 75.0:
+        return "50_75"
+    return "75_100"
+
+
 def compute_student_ledger_row(conn: sqlite3.Connection, student_row: sqlite3.Row, academic_year: str) -> dict:
     d = dict(student_row)
-    agg = conn.execute(
+
+    # Pull class term fees (fallback to split_fee_into_terms if missing)
+    t1_cls = float(d.get("class_term1_fee") or 0)
+    t2_cls = float(d.get("class_term2_fee") or 0)
+    t3_cls = float(d.get("class_term3_fee") or 0)
+    if (t1_cls + t2_cls + t3_cls) <= 0 and float(d.get("tuition_fee_annual") or 0) > 0:
+        t1_cls, t2_cls, t3_cls = split_fee_into_terms(d["tuition_fee_annual"])
+
+    conc_tuition = int(d.get("concession_tuition") or 0)
+    conc_transport = int(d.get("concession_transport") or 0)
+
+    # Apply approved concessions!
+    if conc_tuition == 1:
+        t1_due = t2_due = t3_due = 0.0
+        tuition_fee = 0.0
+    else:
+        t1_due, t2_due, t3_due = t1_cls, t2_cls, t3_cls
+        tuition_fee = round(t1_due + t2_due + t3_due, 2)
+
+    transport_raw = float(d.get("transport_fee_annual") or 0)
+    transport_fee = 0.0 if conc_transport == 1 else transport_raw
+
+    payments = conn.execute(
         """
-        SELECT
-            COALESCE(SUM(tuition_paid), 0) AS tuition_paid,
-            COALESCE(SUM(transport_paid), 0) AS transport_paid,
-            COALESCE(SUM(amount_paid), 0) AS total_paid,
-            COALESCE(SUM(discount_amount), 0) AS total_discount,
-            COUNT(*) AS payment_count
+        SELECT tuition_paid, transport_paid, amount_paid, discount_amount
         FROM payments
         WHERE student_id = ? AND academic_year = ? AND status IN ('Active','Recovered')
+        ORDER BY payment_date ASC, id ASC
         """,
         (d["id"], academic_year),
-    ).fetchone()
+    ).fetchall()
 
-    tuition_fee = float(d["tuition_fee_annual"] or 0)
-    transport_fee = float(d["transport_fee_annual"] or 0)
-    gross_total = tuition_fee + transport_fee
-    discount_given = float(agg["total_discount"] or 0)
-    total_paid = float(agg["total_paid"] or 0)
-    tuition_paid = float(agg["tuition_paid"] or 0)
-    transport_paid = float(agg["transport_paid"] or 0)
+    wf = allocate_terms_waterfall(t1_due, t2_due, t3_due, payments)
+
+    gross_total = round(tuition_fee + transport_fee, 2)
+    discount_given = round(sum(float(p["discount_amount"] or 0) for p in payments), 2)
+    total_paid = round(sum(float(p["amount_paid"] or 0) for p in payments), 2)
+    tuition_paid = round(sum(float(p["tuition_paid"] or 0) for p in payments), 2)
+    transport_paid = round(sum(float(p["transport_paid"] or 0) for p in payments), 2)
     net_fee = max(0.0, gross_total - discount_given)
     remaining = max(0.0, gross_total - discount_given - total_paid)
 
-    if gross_total <= 0 and remaining <= 0.009:
-        fee_status = "Paid"
-    elif remaining <= 0.009:
+    # Paid percentages (both tuition-only and overall combined!)
+    tuition_settled = wf["term1_paid"] + wf["term1_discount"] + wf["term2_paid"] + wf["term2_discount"] + wf["term3_paid"] + wf["term3_discount"]
+    if tuition_fee <= 0.009:
+        tuition_pct = 100.0
+    else:
+        tuition_pct = round(min(100.0, (tuition_settled / tuition_fee) * 100.0), 1)
+
+    if gross_total <= 0.009:
+        overall_pct = 100.0
+    else:
+        overall_pct = round(min(100.0, ((total_paid + discount_given) / gross_total) * 100.0), 1)
+
+    if remaining <= 0.009:
         fee_status = "Paid"
     elif total_paid > 0 or discount_given > 0:
         fee_status = "Partial"
@@ -472,6 +737,8 @@ def compute_student_ledger_row(conn: sqlite3.Connection, student_row: sqlite3.Ro
         {
             "tuition_fee_annual": tuition_fee,
             "transport_fee_annual": transport_fee,
+            "original_tuition_fee": round(t1_cls + t2_cls + t3_cls, 2),
+            "original_transport_fee": transport_raw,
             "gross_total_fee": gross_total,
             "discount_given": discount_given,
             "net_total_fee": net_fee,
@@ -479,9 +746,19 @@ def compute_student_ledger_row(conn: sqlite3.Connection, student_row: sqlite3.Ro
             "transport_paid": transport_paid,
             "total_paid": total_paid,
             "remaining_balance": remaining,
-            "payment_count": int(agg["payment_count"] or 0),
+            "payment_count": len(payments),
             "fee_status": fee_status,
+            "tuition_pct": tuition_pct,
+            "paid_pct": overall_pct,
+            "paid_bracket": compute_bracket(overall_pct),
+            "concession_tuition": conc_tuition,
+            "concession_transport": conc_transport,
+            "concession_reason": d.get("concession_reason") or "",
+            "concession_status": d.get("concession_status") or "None",
+            "aadhar_number": d.get("aadhar_number") or "",
+            "admission_number": d.get("admission_number") or "",
             "bus_route_name": d.get("bus_route_name") or "None",
+            **wf,
         }
     )
     return d
@@ -491,6 +768,7 @@ def fetch_students_with_ledger(conn: sqlite3.Connection, status_filter: str = "A
     year = get_setting(conn, "academic_year", "2026-27")
     query = """
         SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+               c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
                b.route_name AS bus_route_name
         FROM students s
         JOIN classes c ON c.id = s.class_id

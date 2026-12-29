@@ -1,9 +1,11 @@
 """
 Sri Keerthana High School — Automatic Microsoft Excel (.xlsx) Backup Generator
 Creates a crash-safe 4-sheet workbook after every payment or record change.
+Includes 3-Term waterfall breakdown, paid %, Aadhar/Admission No., and Concession status.
 """
 
 import os
+import sys
 import threading
 from datetime import datetime
 
@@ -13,20 +15,19 @@ from openpyxl.utils import get_column_letter
 
 import db
 
-import sys
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
     if BASE_DIR.endswith(".app/Contents/MacOS"):
         BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(BASE_DIR)))
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 DAILY_DIR = os.path.join(BACKUP_DIR, "daily")
 LATEST_BACKUP_PATH = os.path.join(BACKUP_DIR, "Sri_Keerthana_Fee_Backup_Latest.xlsx")
 
 _backup_lock = threading.RLock()
 
-# Palette
 NAVY = "1E3A8A"
 BLUE = "2563EB"
 LIGHT_GRAY = "F1F5F9"
@@ -63,10 +64,10 @@ def _style_title_banner(ws, title: str, subtitle: str, col_count: int):
 
 
 def _style_header_row(ws, row_idx: int, headers: list[str]):
-    ws.row_dimensions[row_idx].height = 24
+    ws.row_dimensions[row_idx].height = 26
     for i, text in enumerate(headers, start=1):
         cell = ws.cell(row=row_idx, column=i, value=text)
-        cell.font = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+        cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor=BLUE)
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = CELL_BORDER
@@ -95,7 +96,7 @@ def _auto_fit_columns(ws, min_widths: dict[int, int] | None = None, max_width: i
         col_idx = col[0].column
         letter = get_column_letter(col_idx)
         max_len = min_widths.get(col_idx, 10)
-        for cell in col[2:]:  # skip merged title rows
+        for cell in col[2:]:
             val = cell.value
             if val is not None:
                 text = str(val)
@@ -104,8 +105,20 @@ def _auto_fit_columns(ws, min_widths: dict[int, int] | None = None, max_width: i
         ws.column_dimensions[letter].width = min(max_len + 4, max_width)
 
 
+def _concession_label(s: dict) -> str:
+    parts = []
+    if s.get("concession_tuition"):
+        parts.append("Free Tuition")
+    if s.get("concession_transport"):
+        parts.append("Free Bus")
+    if parts:
+        return " + ".join(parts)
+    if s.get("concession_status") == "Pending":
+        return "Pending Approval"
+    return "None"
+
+
 def generate_excel_backup(save_daily: bool = True) -> dict:
-    """Builds the 4-sheet crash-protection Excel workbook atomically."""
     with _backup_lock:
         os.makedirs(BACKUP_DIR, exist_ok=True)
         os.makedirs(DAILY_DIR, exist_ok=True)
@@ -121,20 +134,16 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
             all_students = db.fetch_students_with_ledger(conn, "All")
             active_students = [s for s in all_students if s["status"] == "Active"]
             pending_students = [s for s in active_students if s["remaining_balance"] > 0.009]
-            payments = conn.execute(
-                "SELECT * FROM payments ORDER BY id DESC"
-            ).fetchall()
+            payments = conn.execute("SELECT * FROM payments ORDER BY id DESC").fetchall()
 
             wb = Workbook()
 
-            # ----------------------------------------------------------
             # Sheet 1 — Student Master (Editor Data)
-            # ----------------------------------------------------------
             ws1 = wb.active
             ws1.title = "Student Master"
             headers1 = [
-                "Unique Code", "Student Name", "Parent Name", "Class",
-                "Phone Number", "Bus Route", "Status"
+                "Unique Code", "Admission No.", "Aadhar No.", "Student Name",
+                "Parent Name", "Class", "Phone Number", "Bus Route", "Concession", "Status"
             ]
             _style_title_banner(
                 ws1,
@@ -146,102 +155,94 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
 
             for idx, s in enumerate(all_students, start=5):
                 row_vals = [
-                    s["unique_code"], s["student_name"], s["parent_name"],
-                    s["class_name"], s["phone"], s["bus_route_name"], s["status"]
+                    s["unique_code"], s.get("admission_number", ""), s.get("aadhar_number", ""),
+                    s["student_name"], s["parent_name"], s["class_name"], s["phone"],
+                    s["bus_route_name"], _concession_label(s), s["status"]
                 ]
                 ws1.row_dimensions[idx].height = 20
                 for c_idx, val in enumerate(row_vals, start=1):
                     cell = ws1.cell(row=idx, column=c_idx, value=val)
                     cell.border = CELL_BORDER
                     cell.font = Font(name="Calibri", size=10)
-                    if c_idx in (1, 4, 5):
-                        cell.alignment = Alignment(horizontal="center", vertical="center")
-                    else:
-                        cell.alignment = Alignment(horizontal="left", vertical="center")
-                    if idx % 2 == 0 and c_idx != 7:
+                    cell.alignment = Alignment(horizontal="center" if c_idx in (1, 2, 3, 6, 7, 9) else "left", vertical="center")
+                    if idx % 2 == 0 and c_idx != 10:
                         cell.fill = PatternFill("solid", fgColor="F8FAFC")
-                _apply_status_badge(ws1.cell(row=idx, column=7), s["status"])
+                _apply_status_badge(ws1.cell(row=idx, column=10), s["status"])
 
             ws1.freeze_panes = "A5"
-            ws1.auto_filter.ref = f"A4:G{max(4, 4 + len(all_students))}"
-            _auto_fit_columns(ws1, {1: 14, 2: 22, 3: 22, 4: 13, 5: 15, 6: 26, 7: 12})
+            ws1.auto_filter.ref = f"A4:J{max(4, 4 + len(all_students))}"
+            _auto_fit_columns(ws1, {1: 13, 2: 14, 3: 17, 4: 22, 5: 22, 6: 13, 7: 14, 8: 25, 9: 18, 10: 12})
 
-            # ----------------------------------------------------------
-            # Sheet 2 — Fee Summary Ledger
-            # ----------------------------------------------------------
+            # Sheet 2 — Fee Summary Ledger (with 3-Term Breakdown & Paid %)
             ws2 = wb.create_sheet("Fee Summary Ledger")
             headers2 = [
                 "Unique Code", "Student Name", "Class",
-                "Class Tuition Fee", "Transport Route Fee", "Discount Given",
-                "Total Fee", "Total Paid", "Remaining Balance", "Status"
+                "Term 1 Paid", "Term 2 Paid", "Term 3 Paid",
+                "Tuition Fee", "Transport Fee", "Discount Given",
+                "Total Fee", "Total Paid", "Remaining Balance", "Paid %", "Status"
             ]
             _style_title_banner(
                 ws2,
-                f"{school_name} — Fee Summary Ledger",
+                f"{school_name} — 3-Term Fee Summary Ledger",
                 f"Academic Year: {year}   |   Backup Generated: {timestamp}   |   Active Students: {len(active_students)}",
                 len(headers2),
             )
             _style_header_row(ws2, 4, headers2)
 
-            sum_tuition = sum_transport = sum_disc = sum_total = sum_paid = sum_rem = 0.0
+            sums = [0.0] * 9
             for idx, s in enumerate(active_students, start=5):
                 gross = float(s["gross_total_fee"])
-                row_vals = [
+                vals = [
                     s["unique_code"], s["student_name"], s["class_name"],
+                    float(s["term1_paid"]), float(s["term2_paid"]), float(s["term3_paid"]),
                     float(s["tuition_fee_annual"]), float(s["transport_fee_annual"]),
                     float(s["discount_given"]), gross, float(s["total_paid"]),
-                    float(s["remaining_balance"]), s["fee_status"]
+                    float(s["remaining_balance"]), float(s["paid_pct"]) / 100.0, s["fee_status"]
                 ]
-                sum_tuition += row_vals[3]
-                sum_transport += row_vals[4]
-                sum_disc += row_vals[5]
-                sum_total += row_vals[6]
-                sum_paid += row_vals[7]
-                sum_rem += row_vals[8]
+                for k in range(9):
+                    sums[k] += vals[3 + k]
 
                 ws2.row_dimensions[idx].height = 20
-                for c_idx, val in enumerate(row_vals, start=1):
+                for c_idx, val in enumerate(vals, start=1):
                     cell = ws2.cell(row=idx, column=c_idx, value=val)
                     cell.border = CELL_BORDER
                     cell.font = Font(name="Calibri", size=10)
                     if c_idx in (1, 3):
                         cell.alignment = Alignment(horizontal="center", vertical="center")
-                    elif c_idx in (4, 5, 6, 7, 8, 9):
+                    elif 4 <= c_idx <= 12:
                         cell.number_format = '₹#,##0.00'
                         cell.alignment = Alignment(horizontal="right", vertical="center")
-                        if c_idx == 8:
+                        if c_idx == 11:
                             cell.font = Font(name="Calibri", size=10, bold=True, color=GREEN_FG)
-                        elif c_idx == 9 and val > 0.009:
+                        elif c_idx == 12 and val > 0.009:
                             cell.font = Font(name="Calibri", size=10, bold=True, color=RED_FG)
+                    elif c_idx == 13:
+                        cell.number_format = '0.0%'
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                        cell.font = Font(name="Calibri", size=10, bold=True)
                     else:
                         cell.alignment = Alignment(horizontal="left", vertical="center")
-                    if idx % 2 == 0 and c_idx != 10:
+                    if idx % 2 == 0 and c_idx != 14:
                         cell.fill = PatternFill("solid", fgColor="F8FAFC")
-                _apply_status_badge(ws2.cell(row=idx, column=10), s["fee_status"])
+                _apply_status_badge(ws2.cell(row=idx, column=14), s["fee_status"])
 
-            # Totals row
             tot_row = 5 + len(active_students)
             ws2.row_dimensions[tot_row].height = 23
-            totals2 = ["", "TOTAL (Active Students)", f"{len(active_students)} Students",
-                       sum_tuition, sum_transport, sum_disc, sum_total, sum_paid, sum_rem, ""]
+            totals2 = ["", "TOTAL (Active Students)", f"{len(active_students)} Students"] + sums + ["", ""]
             for c_idx, val in enumerate(totals2, start=1):
                 cell = ws2.cell(row=tot_row, column=c_idx, value=val)
                 cell.border = TOTAL_BORDER
                 cell.fill = PatternFill("solid", fgColor=LIGHT_GRAY)
                 cell.font = Font(name="Calibri", size=10.5, bold=True, color=NAVY)
-                if c_idx in (4, 5, 6, 7, 8, 9):
+                if 4 <= c_idx <= 12:
                     cell.number_format = '₹#,##0.00'
                     cell.alignment = Alignment(horizontal="right", vertical="center")
-                else:
-                    cell.alignment = Alignment(horizontal="center" if c_idx == 3 else "left", vertical="center")
 
             ws2.freeze_panes = "A5"
-            ws2.auto_filter.ref = f"A4:J{max(4, tot_row - 1)}"
-            _auto_fit_columns(ws2, {1: 14, 2: 22, 3: 13, 4: 17, 5: 19, 6: 15, 7: 15, 8: 15, 9: 18, 10: 12})
+            ws2.auto_filter.ref = f"A4:N{max(4, tot_row - 1)}"
+            _auto_fit_columns(ws2, {1: 13, 2: 22, 3: 12, 4: 13, 5: 13, 6: 13, 7: 14, 8: 14, 9: 14, 10: 14, 11: 14, 12: 16, 13: 10, 14: 11})
 
-            # ----------------------------------------------------------
             # Sheet 3 — Payment Transactions Log
-            # ----------------------------------------------------------
             ws3 = wb.create_sheet("Payment Transactions Log")
             headers3 = [
                 "Receipt No.", "Date", "Time", "Student Code", "Student Name",
@@ -300,13 +301,11 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
             ws3.auto_filter.ref = f"A4:L{max(4, tot_row3 - 1)}"
             _auto_fit_columns(ws3, {1: 13, 2: 12, 3: 10, 4: 13, 5: 22, 6: 12, 7: 15, 8: 15, 9: 13, 10: 15, 11: 16, 12: 12})
 
-            # ----------------------------------------------------------
             # Sheet 4 — Follow-Up Remarks
-            # ----------------------------------------------------------
             ws4 = wb.create_sheet("Follow-Up Remarks")
             headers4 = [
                 "Student Code", "Student Name", "Class", "Parent Name",
-                "Phone Number", "Remaining Balance", "Staff Remarks"
+                "Phone Number", "Remaining Balance", "Paid %", "Staff Remarks"
             ]
             _style_title_banner(
                 ws4,
@@ -320,7 +319,7 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
                 row_vals = [
                     s["unique_code"], s["student_name"], s["class_name"],
                     s["parent_name"], s["phone"], float(s["remaining_balance"]),
-                    s.get("follow_up_remarks") or ""
+                    float(s["paid_pct"]) / 100.0, s.get("follow_up_remarks") or ""
                 ]
                 ws4.row_dimensions[idx].height = 24
                 for c_idx, val in enumerate(row_vals, start=1):
@@ -333,16 +332,18 @@ def generate_excel_backup(save_daily: bool = True) -> dict:
                         cell.number_format = '₹#,##0.00'
                         cell.alignment = Alignment(horizontal="right", vertical="center")
                         cell.font = Font(name="Calibri", size=10, bold=True, color=RED_FG)
+                    elif c_idx == 7:
+                        cell.number_format = '0.0%'
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
                     else:
-                        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=(c_idx == 7))
+                        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=(c_idx == 8))
                     if idx % 2 == 0:
                         cell.fill = PatternFill("solid", fgColor="F8FAFC")
 
             ws4.freeze_panes = "A5"
-            ws4.auto_filter.ref = f"A4:G{max(4, 4 + len(pending_students))}"
-            _auto_fit_columns(ws4, {1: 14, 2: 22, 3: 13, 4: 22, 5: 15, 6: 18, 7: 44}, max_width=52)
+            ws4.auto_filter.ref = f"A4:H{max(4, 4 + len(pending_students))}"
+            _auto_fit_columns(ws4, {1: 14, 2: 22, 3: 13, 4: 22, 5: 15, 6: 18, 7: 10, 8: 44}, max_width=52)
 
-            # Save atomically
             tmp_path = LATEST_BACKUP_PATH + ".tmp"
             wb.save(tmp_path)
             os.replace(tmp_path, LATEST_BACKUP_PATH)

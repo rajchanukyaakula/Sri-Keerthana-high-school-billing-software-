@@ -1,5 +1,7 @@
 /* =========================================================================
    Admin Dashboard — Principal / Owner (Full System Control)
+   Includes 3-Term Breakdown, % Bracket Analytics, Active Term Switcher,
+   Concession & Hall Ticket Approvals, Fee Setup, Bus Routes, Recovery.
    ========================================================================= */
 
 window.AdminModule = (function () {
@@ -7,8 +9,9 @@ window.AdminModule = (function () {
 
   const TABS = [
     { id: "overview", label: "Overview", icon: icons.home },
+    { id: "approvals", label: "Approvals", icon: icons.receipt },
     { id: "students", label: "Paid / Unpaid List", icon: icons.users },
-    { id: "fees", label: "Tuition Fees", icon: icons.money },
+    { id: "fees", label: "Tuition Fees (3 Terms)", icon: icons.money },
     { id: "routes", label: "Bus Routes", icon: icons.bus },
     { id: "recovery", label: "Receipt Recovery", icon: icons.history },
     { id: "daily", label: "Daily Summary", icon: icons.calendar },
@@ -22,15 +25,38 @@ window.AdminModule = (function () {
     dailyDate: todayISO(),
     dailyAcc: "",
     reportFilter: "all",
+    reportBracket: "",
     reportClass: "",
     reportRoute: "",
     reportQuery: "",
     recoveryQuery: "",
     recoveryData: null,
+    pendingApprovals: 0,
   };
 
   function getTabs() {
     return TABS;
+  }
+
+  function pctBadgeClass(p) {
+    if (p < 25) return "red";
+    if (p < 50) return "amber";
+    if (p < 75) return "blue";
+    return "green";
+  }
+
+  function updateApprovalsTabBadge(count) {
+    state.pendingApprovals = count;
+    const btn = document.querySelector('#subnav-tabs .nav-tab[data-tab="approvals"]');
+    if (!btn) return;
+    const existing = btn.querySelector(".nav-count-badge");
+    if (existing) existing.remove();
+    if (count > 0) {
+      const sp = document.createElement("span");
+      sp.className = "nav-count-badge";
+      sp.textContent = String(count);
+      btn.appendChild(sp);
+    }
   }
 
   async function render(container, tabId) {
@@ -46,6 +72,7 @@ window.AdminModule = (function () {
 
       switch (state.tab) {
         case "overview": return await renderOverview(container);
+        case "approvals": return await renderApprovals(container);
         case "students": return await renderStudentsReport(container);
         case "fees": return await renderFeeSetup(container);
         case "routes": return await renderRoutesSetup(container);
@@ -60,11 +87,13 @@ window.AdminModule = (function () {
   }
 
   // -----------------------------------------------------------------------
-  // OVERVIEW
+  // OVERVIEW (with 3-Term Breakdown, Active Term Switcher & % Brackets)
   // -----------------------------------------------------------------------
   async function renderOverview(container) {
     const ov = await API.get("/api/admin/overview");
     const pct = ov.gross_total_due > 0 ? Math.min(100, Math.round(((ov.total_collected + ov.total_discount) / ov.gross_total_due) * 100)) : 0;
+    const totalPendingApprovals = (ov.pending_concessions || 0) + (ov.pending_hall_tickets || 0);
+    updateApprovalsTabBadge(totalPendingApprovals);
 
     container.innerHTML = `
       <div class="dash-header">
@@ -76,10 +105,25 @@ window.AdminModule = (function () {
           </div>
         </div>
         <div class="dash-actions">
+          <div class="active-term-switcher" title="Select which term is currently active for exams & billing">
+            <span style="font-size:11.5px;font-weight:700;color:var(--text-muted);padding:0 6px;">Active Term:</span>
+            ${[1, 2, 3].map((t) => `<button type="button" class="active-term-btn ${ov.active_term === t ? "active" : ""}" data-term="${t}">Term ${t}</button>`).join("")}
+          </div>
           <button class="btn btn-outline" id="btn-ov-refresh">Refresh</button>
-          <button class="btn btn-success" id="btn-ov-backup">${icons.download} Download Latest Excel Backup</button>
+          <button class="btn btn-success" id="btn-ov-backup">${icons.download} Excel Backup</button>
         </div>
       </div>
+
+      ${totalPendingApprovals > 0 ? `
+        <div class="alert alert-warning" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <strong>Pending Principal Approvals:</strong>
+            ${ov.pending_concessions || 0} Concession Request(s) &bull;
+            ${ov.pending_hall_tickets || 0} Hall Ticket Exception Request(s) waiting for your review.
+          </div>
+          <button class="btn btn-sm btn-warning" id="btn-ov-approvals">Review &amp; Approve Now</button>
+        </div>
+      ` : ""}
 
       <div class="kpi-grid">
         <div class="kpi-card navy">
@@ -95,19 +139,60 @@ window.AdminModule = (function () {
         <div class="kpi-card red">
           <div class="kpi-label">Total Pending / Remaining</div>
           <div class="kpi-value" style="color:var(--red-text);">${esc(fmtINR(ov.total_pending))}</div>
-          <div class="kpi-sub">Discounts Given: ${esc(fmtINR(ov.total_discount))}</div>
+          <div class="kpi-sub">Total Discounts Given: ${esc(fmtINR(ov.total_discount))}</div>
         </div>
         <div class="kpi-card amber">
-          <div class="kpi-label">Student Payment Status</div>
-          <div class="kpi-value">${ov.paid_count} / ${ov.total_active_students} Paid</div>
-          <div class="kpi-sub">${ov.partial_count} Partial &bull; ${ov.pending_count} Zero Paid &bull; ${pct}% Settled</div>
+          <div class="kpi-label">Overall Settlement</div>
+          <div class="kpi-value">${pct}% Settled</div>
+          <div class="kpi-sub">${ov.paid_count} Full Paid &bull; ${ov.partial_count} Partial &bull; ${ov.pending_count} Zero Paid</div>
         </div>
+      </div>
+
+      <h3 style="margin:6px 0 10px;font-size:15.5px;color:var(--navy);">Term-Wise Tuition Breakdown (1st, 2nd &amp; 3rd Term)</h3>
+      <div class="term-grid">
+        ${(ov.term_summary || []).map((t) => `
+          <div class="term-card t${t.term} ${ov.active_term === t.term ? "active-term" : ""}">
+            <div class="term-card-head">
+              <h4>${esc(t.label)} ${ov.active_term === t.term ? `<span class="badge badge-blue">Active</span>` : ""}</h4>
+              <span class="pct-pill-mini ${pctBadgeClass(t.settled_pct)}">${t.settled_pct}% Settled</span>
+            </div>
+            <div class="term-row"><span class="k">Expected to Collect</span><span class="v">${esc(fmtINR(t.expected))}</span></div>
+            <div class="term-row"><span class="k">Collected (${t.collected_pct}%)</span><span class="v text-green">${esc(fmtINR(t.collected))}</span></div>
+            <div class="term-row"><span class="k">Discount Given</span><span class="v text-amber">${esc(fmtINR(t.discount))}</span></div>
+            <div class="term-row"><span class="k">Remaining / Pending</span><span class="v ${t.remaining > 0 ? "text-red" : "text-green"}">${esc(fmtINR(t.remaining))}</span></div>
+            <div class="progress-track mt-2"><div class="progress-fill" style="width:${t.settled_pct}%"></div></div>
+          </div>
+        `).join("")}
+      </div>
+
+      <h3 style="margin:6px 0 10px;font-size:15.5px;color:var(--navy);">Students by Fee Paid Percentage Bracket (Click to View List)</h3>
+      <div class="bracket-grid">
+        <button type="button" class="bracket-card b-red btn-jump-bracket" data-b="below_25">
+          <div class="bc-label">Below 25% Paid</div>
+          <div class="bc-val">${ov.brackets.below_25}</div>
+          <div class="bc-sub">0% – 24.9% of total fee</div>
+        </button>
+        <button type="button" class="bracket-card b-amber btn-jump-bracket" data-b="25_50">
+          <div class="bc-label">25% – 50% Paid</div>
+          <div class="bc-val">${ov.brackets["25_50"]}</div>
+          <div class="bc-sub">25% – 49.9% of total fee</div>
+        </button>
+        <button type="button" class="bracket-card b-blue btn-jump-bracket" data-b="50_75">
+          <div class="bc-label">50% – 75% Paid</div>
+          <div class="bc-val">${ov.brackets["50_75"]}</div>
+          <div class="bc-sub">50% – 74.9% of total fee</div>
+        </button>
+        <button type="button" class="bracket-card b-green btn-jump-bracket" data-b="75_100">
+          <div class="bc-label">75% – 100% Paid</div>
+          <div class="bc-val">${ov.brackets["75_100"]}</div>
+          <div class="bc-sub">Includes ${ov.brackets.full_paid} fully paid (100%)</div>
+        </button>
       </div>
 
       <div class="promotion-banner">
         <div>
           <h3>Annual Class Upgrade (Promote All Students)</h3>
-          <p>Current Year: <strong>${esc(ov.academic_year)}</strong> &rarr; Next Year: <strong>${esc(ov.next_suggested_year)}</strong>. Promotes Nursery &rarr; LKG &rarr; UKG &rarr; 1st &rarr; ... &rarr; 10th, marks 10th Class as Graduated, preserves payment history &amp; updates tuition fees automatically.</p>
+          <p>Current Year: <strong>${esc(ov.academic_year)}</strong> &rarr; Next Year: <strong>${esc(ov.next_suggested_year)}</strong>. Promotes Nursery &rarr; LKG &rarr; UKG &rarr; 1st &rarr; ... &rarr; 10th, marks 10th Class as Graduated, preserves payment history &amp; recalculates tuition fees.</p>
         </div>
         <button class="btn btn-warning btn-lg" id="btn-promote-all">${icons.arrowUp} Upgrade / Promote All Students</button>
       </div>
@@ -133,42 +218,23 @@ window.AdminModule = (function () {
                 </div>
               `).join("")}
             </div>
-            <div class="mt-2">
-              <div class="form-hint mb-2">Overall Annual Collection Progress: <strong>${pct}%</strong></div>
-              <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-            </div>
           </div>
         </div>
 
         <div class="card">
           <div class="card-header">
-            <h3>${icons.history} Recent Class Promotions &amp; Backup</h3>
+            <h3>${icons.history} Recent Promotions &amp; Backup</h3>
           </div>
           <div class="card-body">
             <div class="alert alert-success">
               <strong>Automatic Excel Crash Protection Active</strong><br/>
               Last updated: <strong>${esc(fmtDateTime(ov.last_backup_at))}</strong>
             </div>
-            <div class="flex-gap mb-3">
+            <div class="flex-gap mb-2">
               <span class="badge badge-green">Active: ${ov.total_active_students}</span>
               <span class="badge badge-blue">Graduated: ${ov.graduated_count}</span>
-              <span class="badge badge-slate">Archived/Removed: ${ov.removed_count}</span>
+              <span class="badge badge-slate">Archived: ${ov.removed_count}</span>
             </div>
-            ${ov.promotions.length ? `
-              <table class="data-table">
-                <thead><tr><th>From &rarr; To</th><th>Promoted</th><th>Graduated</th><th>Date</th></tr></thead>
-                <tbody>
-                  ${ov.promotions.map((p) => `
-                    <tr>
-                      <td><strong>${esc(p.from_year)} &rarr; ${esc(p.to_year)}</strong></td>
-                      <td>${p.promoted_count}</td>
-                      <td>${p.graduated_count}</td>
-                      <td>${esc(fmtDateTime(p.performed_at))}</td>
-                    </tr>
-                  `).join("")}
-                </tbody>
-              </table>
-            ` : `<div class="form-hint">No annual promotions recorded yet.</div>`}
           </div>
         </div>
       </div>
@@ -176,46 +242,60 @@ window.AdminModule = (function () {
       <div class="card">
         <div class="card-header">
           <h3>Class-Wise Fee Collection Summary (Nursery to 10th Class)</h3>
-          <button class="btn btn-sm btn-outline" id="btn-go-fees">Edit Tuition Fees</button>
+          <button class="btn btn-sm btn-outline" id="btn-go-fees">Edit 3-Term Fees</button>
         </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>Class</th>
-                <th class="num">Annual Tuition</th>
-                <th class="center">Students</th>
-                <th class="num">Total Due</th>
-                <th class="num">Discount</th>
-                <th class="num">Collected</th>
-                <th class="num">Pending</th>
-                <th style="min-width:120px;">Progress</th>
+                <th>Class</th><th class="num">Term 1</th><th class="num">Term 2</th><th class="num">Term 3</th>
+                <th class="num">Annual Tuition</th><th class="center">Students</th>
+                <th class="num">Total Due</th><th class="num">Collected</th><th class="num">Pending</th>
               </tr>
             </thead>
             <tbody>
-              ${ov.class_summary.map((c) => {
-                const cp = c.total_due > 0 ? Math.min(100, Math.round(((c.collected + c.discount) / c.total_due) * 100)) : 0;
-                return `
-                  <tr>
-                    <td><strong>${esc(c.class_name)}</strong></td>
-                    <td class="num">${esc(fmtINR(c.tuition_fee))}</td>
-                    <td class="center">${c.students}</td>
-                    <td class="num">${esc(fmtINR(c.total_due))}</td>
-                    <td class="num text-amber">${esc(fmtINR(c.discount))}</td>
-                    <td class="num text-green">${esc(fmtINR(c.collected))}</td>
-                    <td class="num ${c.pending > 0 ? "text-red" : "text-green"}">${esc(fmtINR(c.pending))}</td>
-                    <td>
-                      <div class="progress-track"><div class="progress-fill" style="width:${cp}%"></div></div>
-                    </td>
-                  </tr>
-                `;
-              }).join("")}
+              ${ov.class_summary.map((c) => `
+                <tr>
+                  <td><strong>${esc(c.class_name)}</strong></td>
+                  <td class="num">${esc(fmtINR(c.term1_fee))}</td>
+                  <td class="num">${esc(fmtINR(c.term2_fee))}</td>
+                  <td class="num">${esc(fmtINR(c.term3_fee))}</td>
+                  <td class="num"><strong>${esc(fmtINR(c.tuition_fee))}</strong></td>
+                  <td class="center">${c.students}</td>
+                  <td class="num">${esc(fmtINR(c.total_due))}</td>
+                  <td class="num text-green">${esc(fmtINR(c.collected))}</td>
+                  <td class="num ${c.pending > 0 ? "text-red" : "text-green"}">${esc(fmtINR(c.pending))}</td>
+                </tr>
+              `).join("")}
             </tbody>
           </table>
         </div>
       </div>
     `;
 
+    container.querySelectorAll(".active-term-btn").forEach((b) => {
+      b.onclick = async () => {
+        const term = Number(b.dataset.term);
+        try {
+          await API.put("/api/admin/active-term", { active_term: term });
+          toast(`Active exam/billing term switched to Term ${term}!`, "success");
+          renderOverview(container);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    container.querySelectorAll(".btn-jump-bracket").forEach((b) => {
+      b.onclick = () => {
+        state.reportBracket = b.dataset.b;
+        state.reportFilter = "all";
+        App.switchTab("students");
+      };
+    });
+
+    const appBtn = container.querySelector("#btn-ov-approvals");
+    if (appBtn) appBtn.onclick = () => App.switchTab("approvals");
     container.querySelector("#btn-ov-refresh").onclick = () => renderOverview(container);
     container.querySelector("#btn-ov-backup").onclick = () => App.downloadExcelBackup();
     container.querySelector("#btn-go-daily").onclick = () => App.switchTab("daily");
@@ -223,68 +303,214 @@ window.AdminModule = (function () {
     container.querySelector("#btn-promote-all").onclick = () => openPromoteModal(ov);
   }
 
+  // -----------------------------------------------------------------------
+  // APPROVALS TAB (Concessions + Hall Ticket Exception Requests)
+  // -----------------------------------------------------------------------
+  async function renderApprovals(container) {
+    const [concessions, htReqs] = await Promise.all([
+      API.get("/api/concessions"),
+      API.get("/api/hall-tickets/requests"),
+    ]);
+    const pConc = concessions.filter((c) => c.status === "Pending").length;
+    const pHt = htReqs.filter((h) => h.status === "Pending").length;
+    updateApprovalsTabBadge(pConc + pHt);
+
+    container.innerHTML = `
+      <div class="dash-header">
+        <div class="dash-header-left">
+          <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
+          <div>
+            <h2>Principal Approvals Center</h2>
+            <p>Review free-education / transport concession requests and hall ticket exception requests submitted by the Editor.</p>
+          </div>
+        </div>
+        <div class="dash-actions">
+          <span class="badge badge-amber">Concessions Pending: ${pConc}</span>
+          <span class="badge badge-red">Hall Tickets Pending: ${pHt}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>${icons.money} Free Education / Transport Concession Requests (${concessions.length})</h3></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Student</th><th>Class</th><th>Requested Free</th>
+                <th style="min-width:240px;">Editor's Reason / Reference Note</th>
+                <th>Requested By</th><th class="center">Status</th><th>Principal Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${concessions.map((c) => {
+                const reqTags = [];
+                if (c.request_tuition) reqTags.push(`<span class="badge badge-blue">Free Tuition</span>`);
+                if (c.request_transport) reqTags.push(`<span class="badge badge-amber">Free Bus</span>`);
+                return `
+                  <tr>
+                    <td><span class="code-chip">${esc(c.unique_code)}</span> <strong>${esc(c.student_name)}</strong><div class="form-hint">${esc(c.parent_name)} &bull; ${esc(c.phone)}</div></td>
+                    <td class="no-wrap">${esc(c.class_name)}</td>
+                    <td><div class="flex-gap">${reqTags.join("")}</div></td>
+                    <td><strong>${esc(c.reason)}</strong>${c.admin_note ? `<div class="form-hint">Principal note: ${esc(c.admin_note)}</div>` : ""}</td>
+                    <td>${esc(c.requested_by)}<div class="form-hint">${esc(fmtDateTime(c.requested_at))}</div></td>
+                    <td class="center">${statusBadge(c.status)}</td>
+                    <td class="no-wrap">
+                      ${c.status === "Pending" ? `
+                        <button class="btn btn-sm btn-success btn-decide-conc" data-id="${c.id}" data-action="approve" data-name="${esc(c.student_name)}">Approve</button>
+                        <button class="btn btn-sm btn-soft-danger btn-decide-conc" data-id="${c.id}" data-action="reject" data-name="${esc(c.student_name)}">Reject</button>
+                      ` : `<span class="form-hint">${esc(c.decided_by || "")}</span>`}
+                    </td>
+                  </tr>
+                `;
+              }).join("") || `<tr><td colspan="7" class="center text-muted" style="padding:24px;">No concession requests yet.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>${icons.receipt} Hall Ticket Exception Requests (&lt;75% Term Fee) (${htReqs.length})</h3></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Student</th><th>Class</th><th>Exam &amp; Term</th>
+                <th class="center">Term Paid %</th><th class="num">Term Pending</th>
+                <th style="min-width:240px;">Parent Request / Payment Promise Note</th>
+                <th class="center">Status</th><th>Principal Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${htReqs.map((h) => `
+                <tr>
+                  <td><span class="code-chip">${esc(h.unique_code)}</span> <strong>${esc(h.student_name)}</strong><div class="form-hint">${esc(h.parent_name)} &bull; ${esc(h.phone)}</div></td>
+                  <td class="no-wrap">${esc(h.class_name)}</td>
+                  <td><strong>${esc(h.exam_name)}</strong><div class="form-hint">Term ${h.term}</div></td>
+                  <td class="center"><span class="pct-pill-mini ${pctBadgeClass(h.term_paid_pct)}">${h.term_paid_pct}%</span></td>
+                  <td class="num text-red">${esc(fmtINR(h.term_pending_amount))}</td>
+                  <td><strong>${esc(h.reason)}</strong>${h.admin_note ? `<div class="form-hint">Principal note: ${esc(h.admin_note)}</div>` : ""}</td>
+                  <td class="center">${statusBadge(h.status)}</td>
+                  <td class="no-wrap">
+                    ${h.status === "Pending" ? `
+                      <button class="btn btn-sm btn-success btn-decide-ht" data-id="${h.id}" data-action="approve" data-name="${esc(h.student_name)}">Allow Hall Ticket</button>
+                      <button class="btn btn-sm btn-soft-danger btn-decide-ht" data-id="${h.id}" data-action="reject" data-name="${esc(h.student_name)}">Reject</button>
+                    ` : `<span class="form-hint">${esc(h.decided_by || "")}</span>`}
+                  </td>
+                </tr>
+              `).join("") || `<tr><td colspan="8" class="center text-muted" style="padding:24px;">No hall ticket exception requests yet.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll(".btn-decide-conc").forEach((btn) => {
+      btn.onclick = () => {
+        const approve = btn.dataset.action === "approve";
+        showModal({
+          title: `${approve ? "Approve" : "Reject"} Concession — ${btn.dataset.name}`,
+          bodyHtml: `
+            <p>${approve ? "Approving immediately applies the free concession (sets fee to ₹0 for selected items) and updates Excel backup." : "Rejecting leaves full fees payable."}</p>
+            <div class="form-group"><label>Principal Remark (Optional)</label><input id="dec-note" class="form-control" placeholder="e.g. Verified RTE letter / Approved by Principal" /></div>
+          `,
+          footerHtml: `
+            <button class="btn btn-outline" onclick="Utils.closeModal()">Cancel</button>
+            <button class="btn ${approve ? "btn-success" : "btn-danger"}" id="dec-ok">${approve ? "Confirm Approve" : "Confirm Reject"}</button>
+          `,
+          onOpen: (root, close) => {
+            root.querySelector("#dec-ok").onclick = async () => {
+              await API.post(`/api/concessions/${btn.dataset.id}/decide`, {
+                action: btn.dataset.action,
+                admin_note: root.querySelector("#dec-note").value.trim(),
+              });
+              toast(`Concession ${approve ? "approved and applied" : "rejected"}!`, "success");
+              close();
+              App.refreshBackupChip();
+              renderApprovals(container);
+            };
+          },
+        });
+      };
+    });
+
+    container.querySelectorAll(".btn-decide-ht").forEach((btn) => {
+      btn.onclick = () => {
+        const approve = btn.dataset.action === "approve";
+        showModal({
+          title: `${approve ? "Allow" : "Reject"} Hall Ticket — ${btn.dataset.name}`,
+          bodyHtml: `
+            <p>${approve ? "The Editor will immediately be able to print this student's Hall Ticket." : "This student's Hall Ticket will remain blocked until fees reach 75%."}</p>
+            <div class="form-group"><label>Principal Remark (Optional)</label><input id="dec-ht-note" class="form-control" placeholder="e.g. Pay remaining within 10 days" /></div>
+          `,
+          footerHtml: `
+            <button class="btn btn-outline" onclick="Utils.closeModal()">Cancel</button>
+            <button class="btn ${approve ? "btn-success" : "btn-danger"}" id="dec-ht-ok">${approve ? "Approve Hall Ticket" : "Reject Request"}</button>
+          `,
+          onOpen: (root, close) => {
+            root.querySelector("#dec-ht-ok").onclick = async () => {
+              await API.post(`/api/hall-tickets/requests/${btn.dataset.id}/decide`, {
+                action: btn.dataset.action,
+                admin_note: root.querySelector("#dec-ht-note").value.trim(),
+              });
+              toast(`Hall ticket request ${approve ? "approved" : "rejected"}!`, "success");
+              close();
+              renderApprovals(container);
+            };
+          },
+        });
+      };
+    });
+  }
+
   function openPromoteModal(ov) {
     showModal({
       title: "Confirm Annual Class Upgrade (Promote All Students)",
       bodyHtml: `
         <div class="alert alert-warning">
-          <strong>Warning:</strong> This action promotes ALL <strong>${ov.total_active_students}</strong> active students to the next class and marks all <strong>10th Class</strong> students as <strong>Graduated / Passed Out</strong>.
+          <strong>Warning:</strong> This promotes ALL <strong>${ov.total_active_students}</strong> active students to the next class and marks <strong>10th Class</strong> students as <strong>Graduated / Passed Out</strong>.
         </div>
-        <p style="font-size:13.5px;">Previous academic year records and payment receipts will be safely preserved in student history, and each student's annual tuition fee will recalculate for the new class.</p>
-        <div class="form-group mt-3">
-          <label>New Academic Year <span class="req">*</span></label>
-          <input type="text" class="form-control" id="promo-new-year" value="${esc(ov.next_suggested_year)}" placeholder="e.g. 2027-28" />
-        </div>
-        <div class="form-group mt-3">
-          <label>Type <strong>PROMOTE</strong> to confirm this upgrade <span class="req">*</span></label>
-          <input type="text" class="form-control" id="promo-confirm-text" placeholder="PROMOTE" autocomplete="off" />
-        </div>
+        <div class="form-group mt-3"><label>New Academic Year <span class="req">*</span></label><input type="text" class="form-control" id="promo-new-year" value="${esc(ov.next_suggested_year)}" /></div>
+        <div class="form-group mt-3"><label>Type <strong>PROMOTE</strong> to confirm <span class="req">*</span></label><input type="text" class="form-control" id="promo-confirm-text" placeholder="PROMOTE" autocomplete="off" /></div>
       `,
-      footerHtml: `
-        <button class="btn btn-outline" id="promo-cancel">Cancel</button>
-        <button class="btn btn-danger" id="promo-submit">Yes, Promote All Students</button>
-      `,
+      footerHtml: `<button class="btn btn-outline" id="promo-cancel">Cancel</button><button class="btn btn-danger" id="promo-submit">Yes, Promote All Students</button>`,
       onOpen: (root, close) => {
         root.querySelector("#promo-cancel").onclick = close;
         root.querySelector("#promo-submit").onclick = async () => {
-          const newYear = root.querySelector("#promo-new-year").value.trim();
-          const confirmTxt = root.querySelector("#promo-confirm-text").value.trim().toUpperCase();
-          if (confirmTxt !== "PROMOTE") {
+          if (root.querySelector("#promo-confirm-text").value.trim().toUpperCase() !== "PROMOTE") {
             toast("Please type PROMOTE in the confirmation box.", "warning");
             return;
           }
-          if (!newYear) {
-            toast("Please enter the new academic year.", "warning");
-            return;
-          }
-          const btn = root.querySelector("#promo-submit");
-          btn.disabled = true;
-          try {
-            const res = await API.post("/api/admin/promote", { confirm: true, new_academic_year: newYear });
-            App.updateAcademicYear(res.to_year);
-            toast(`Promoted ${res.promoted_count} students; ${res.graduated_count} graduated to ${res.to_year}!`, "success", 5000);
-            close();
-            renderOverview(document.getElementById("tab-content"));
-          } catch (err) {
-            btn.disabled = false;
-            toast(err.message, "error");
-          }
+          const newYear = root.querySelector("#promo-new-year").value.trim();
+          const res = await API.post("/api/admin/promote", { confirm: true, new_academic_year: newYear });
+          App.updateAcademicYear(res.to_year);
+          toast(`Promoted ${res.promoted_count} students; ${res.graduated_count} graduated!`, "success", 5000);
+          close();
+          renderOverview(document.getElementById("tab-content"));
         };
       },
     });
   }
 
   // -----------------------------------------------------------------------
-  // PAID / UNPAID STUDENT REPORT
+  // PAID / UNPAID STUDENT REPORT (with 4 Percentage Brackets + Term %!)
   // -----------------------------------------------------------------------
   async function renderStudentsReport(container) {
+    const allActive = await API.get("/api/students?status=Active");
+    const counts = {
+      below_25: allActive.filter((s) => s.paid_bracket === "below_25").length,
+      "25_50": allActive.filter((s) => s.paid_bracket === "25_50").length,
+      "50_75": allActive.filter((s) => s.paid_bracket === "50_75").length,
+      "75_100": allActive.filter((s) => s.paid_bracket === "75_100").length,
+      full: allActive.filter((s) => s.fee_status === "Paid").length,
+    };
+
     container.innerHTML = `
       <div class="dash-header">
         <div class="dash-header-left">
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
           <div>
-            <h2>Paid &amp; Unpaid / Pending Students Report</h2>
-            <p>Filter active students by payment status, class, and bus route</p>
+            <h2>Paid &amp; Unpaid Students Report (% Brackets)</h2>
+            <p>Click any percentage bracket card to filter students immediately</p>
           </div>
         </div>
         <div class="dash-actions">
@@ -293,13 +519,43 @@ window.AdminModule = (function () {
         </div>
       </div>
 
+      <div class="bracket-grid">
+        <button type="button" class="bracket-card b-red rep-b-card ${state.reportBracket === "below_25" ? "active" : ""}" data-b="below_25">
+          <div class="bc-label">Below 25% Paid</div>
+          <div class="bc-val">${counts.below_25}</div>
+          <div class="bc-sub">Click to filter</div>
+        </button>
+        <button type="button" class="bracket-card b-amber rep-b-card ${state.reportBracket === "25_50" ? "active" : ""}" data-b="25_50">
+          <div class="bc-label">25% – 50% Paid</div>
+          <div class="bc-val">${counts["25_50"]}</div>
+          <div class="bc-sub">Click to filter</div>
+        </button>
+        <button type="button" class="bracket-card b-blue rep-b-card ${state.reportBracket === "50_75" ? "active" : ""}" data-b="50_75">
+          <div class="bc-label">50% – 75% Paid</div>
+          <div class="bc-val">${counts["50_75"]}</div>
+          <div class="bc-sub">Click to filter</div>
+        </button>
+        <button type="button" class="bracket-card b-green rep-b-card ${state.reportBracket === "75_100" ? "active" : ""}" data-b="75_100">
+          <div class="bc-label">75% – 100% Paid</div>
+          <div class="bc-val">${counts["75_100"]}</div>
+          <div class="bc-sub">${counts.full} fully paid (100%)</div>
+        </button>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <div class="filter-bar" style="width:100%;">
+            <select id="rep-bracket" class="form-control">
+              <option value="">All % Brackets</option>
+              <option value="below_25">Below 25% Paid</option>
+              <option value="25_50">25% – 50% Paid</option>
+              <option value="50_75">50% – 75% Paid</option>
+              <option value="75_100">75% – 100% Paid</option>
+            </select>
             <select id="rep-status" class="form-control">
-              <option value="all">All Active Students</option>
+              <option value="all">All Statuses</option>
               <option value="Paid">Fully Paid Only</option>
-              <option value="unpaid_all">All Unpaid / Pending (Partial + Zero)</option>
+              <option value="unpaid_all">All Unpaid (Partial + Zero)</option>
               <option value="Partial">Partial Paid Only</option>
               <option value="Pending">Zero Paid Only</option>
             </select>
@@ -309,16 +565,17 @@ window.AdminModule = (function () {
             </select>
             <select id="rep-route" class="form-control">
               <option value="">All Bus Routes</option>
-              <option value="none">No Bus (Self Transport)</option>
+              <option value="none">No Bus</option>
               ${state.routes.map((r) => `<option value="${r.id}">${esc(r.route_name)}</option>`).join("")}
             </select>
-            <input type="text" id="rep-q" class="form-control" style="flex:1;min-width:180px;" placeholder="Search code, student, parent, phone..." value="${esc(state.reportQuery)}" />
+            <input type="text" id="rep-q" class="form-control" style="flex:1;min-width:170px;" placeholder="Search code, name, parent, phone..." value="${esc(state.reportQuery)}" />
           </div>
         </div>
         <div class="table-wrap" id="rep-table-wrap"></div>
       </div>
     `;
 
+    container.querySelector("#rep-bracket").value = state.reportBracket;
     container.querySelector("#rep-status").value = state.reportFilter;
     container.querySelector("#rep-class").value = state.reportClass;
     container.querySelector("#rep-route").value = state.reportRoute;
@@ -328,6 +585,7 @@ window.AdminModule = (function () {
     async function loadTable() {
       const qs = new URLSearchParams({ status: "Active" });
       if (state.reportFilter !== "all") qs.set("fee_status", state.reportFilter);
+      if (state.reportBracket) qs.set("bracket", state.reportBracket);
       if (state.reportClass) qs.set("class_id", state.reportClass);
       if (state.reportRoute) qs.set("route_id", state.reportRoute);
       if (state.reportQuery) qs.set("q", state.reportQuery);
@@ -343,42 +601,70 @@ window.AdminModule = (function () {
           <thead>
             <tr>
               <th>Code</th><th>Student Name</th><th>Class</th><th>Parent &amp; Phone</th>
-              <th>Bus Route</th><th class="num">Tuition</th><th class="num">Transport</th>
-              <th class="num">Discount</th><th class="num">Paid</th><th class="num">Remaining</th>
-              <th class="center">Status</th>
+              <th class="num">Total Fee</th><th class="num">Paid</th><th class="num">Discount</th>
+              <th class="num">Remaining</th><th style="min-width:120px;">Paid %</th>
+              <th class="center">T1 / T2 / T3 %</th><th class="center">Status</th>
             </tr>
           </thead>
           <tbody>
             ${currentList.map((s) => `
               <tr>
                 <td><span class="code-chip">${esc(s.unique_code)}</span></td>
-                <td><strong>${esc(s.student_name)}</strong></td>
+                <td>
+                  <strong>${esc(s.student_name)}</strong>
+                  ${s.concession_tuition ? `<div class="form-hint" style="color:var(--primary);font-weight:700;">Free Tuition</div>` : ""}
+                  ${s.concession_transport ? `<div class="form-hint" style="color:var(--amber-text);font-weight:700;">Free Bus</div>` : ""}
+                </td>
                 <td class="no-wrap">${esc(s.class_name)}</td>
                 <td>${esc(s.parent_name)}<div class="form-hint">${esc(s.phone)}</div></td>
-                <td>${esc(s.bus_route_name)}</td>
-                <td class="num">${esc(fmtINR(s.tuition_fee_annual))}</td>
-                <td class="num">${esc(fmtINR(s.transport_fee_annual))}</td>
-                <td class="num text-amber">${esc(fmtINR(s.discount_given))}</td>
+                <td class="num">${esc(fmtINR(s.gross_total_fee))}</td>
                 <td class="num text-green">${esc(fmtINR(s.total_paid))}</td>
+                <td class="num text-amber">${esc(fmtINR(s.discount_given))}</td>
                 <td class="num ${s.remaining_balance > 0 ? "text-red" : "text-green"}">${esc(fmtINR(s.remaining_balance))}</td>
+                <td>
+                  <div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;font-weight:800;margin-bottom:3px;">
+                    <span class="pct-pill-mini ${pctBadgeClass(s.paid_pct)}">${s.paid_pct}%</span>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill" style="width:${s.paid_pct}%"></div></div>
+                </td>
+                <td class="center no-wrap" style="font-size:11px;">
+                  <span class="pct-pill-mini ${pctBadgeClass(s.term1_pct)}">${s.term1_pct}%</span>
+                  <span class="pct-pill-mini ${pctBadgeClass(s.term2_pct)}">${s.term2_pct}%</span>
+                  <span class="pct-pill-mini ${pctBadgeClass(s.term3_pct)}">${s.term3_pct}%</span>
+                </td>
                 <td class="center">${statusBadge(s.fee_status)}</td>
               </tr>
             `).join("") || `<tr><td colspan="11" class="center text-muted" style="padding:28px;">No students match the selected filters.</td></tr>`}
           </tbody>
           <tfoot>
             <tr>
-              <td colspan="5">Total (${currentList.length} students)</td>
-              <td class="num" colspan="2">${esc(fmtINR(sumDue))}</td>
-              <td class="num text-amber">${esc(fmtINR(sumDisc))}</td>
+              <td colspan="4">Total (${currentList.length} students)</td>
+              <td class="num">${esc(fmtINR(sumDue))}</td>
               <td class="num text-green">${esc(fmtINR(sumPaid))}</td>
+              <td class="num text-amber">${esc(fmtINR(sumDisc))}</td>
               <td class="num text-red">${esc(fmtINR(sumRem))}</td>
-              <td></td>
+              <td colspan="3"></td>
             </tr>
           </tfoot>
         </table>
       `;
     }
 
+    container.querySelectorAll(".rep-b-card").forEach((card) => {
+      card.onclick = () => {
+        const b = card.dataset.b;
+        state.reportBracket = state.reportBracket === b ? "" : b;
+        container.querySelector("#rep-bracket").value = state.reportBracket;
+        container.querySelectorAll(".rep-b-card").forEach((c) => c.classList.toggle("active", c.dataset.b === state.reportBracket));
+        loadTable();
+      };
+    });
+
+    container.querySelector("#rep-bracket").onchange = (e) => {
+      state.reportBracket = e.target.value;
+      container.querySelectorAll(".rep-b-card").forEach((c) => c.classList.toggle("active", c.dataset.b === state.reportBracket));
+      loadTable();
+    };
     container.querySelector("#rep-status").onchange = (e) => { state.reportFilter = e.target.value; loadTable(); };
     container.querySelector("#rep-class").onchange = (e) => { state.reportClass = e.target.value; loadTable(); };
     container.querySelector("#rep-route").onchange = (e) => { state.reportRoute = e.target.value; loadTable(); };
@@ -393,7 +679,7 @@ window.AdminModule = (function () {
   }
 
   // -----------------------------------------------------------------------
-  // TUITION FEE SETUP
+  // 3-TERM TUITION FEE SETUP
   // -----------------------------------------------------------------------
   async function renderFeeSetup(container) {
     container.innerHTML = `
@@ -401,8 +687,8 @@ window.AdminModule = (function () {
         <div class="dash-header-left">
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
           <div>
-            <h2>Annual Tuition Fee Setup (Nursery to 10th Class)</h2>
-            <p>Updating a class tuition fee automatically updates active students in that class &amp; the Excel backup.</p>
+            <h2>3-Term Tuition Fee Setup (Nursery to 10th Class)</h2>
+            <p>Set Term 1, Term 2 &amp; Term 3 fees. Payments automatically complete Term 1 first, then Term 2, then Term 3!</p>
           </div>
         </div>
       </div>
@@ -414,8 +700,11 @@ window.AdminModule = (function () {
               <tr>
                 <th>Order</th>
                 <th>Class</th>
-                <th class="center">Active Students</th>
-                <th>Annual Tuition Fee (₹)</th>
+                <th class="center">Students</th>
+                <th>Term 1 Fee (₹)</th>
+                <th>Term 2 Fee (₹)</th>
+                <th>Term 3 Fee (₹)</th>
+                <th class="num">Annual Total</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -425,12 +714,11 @@ window.AdminModule = (function () {
                   <td>${c.sort_order}</td>
                   <td><strong>${esc(c.name)}</strong></td>
                   <td class="center"><span class="badge badge-blue">${c.student_count}</span></td>
-                  <td>
-                    <input type="number" min="0" step="100" class="form-control" style="max-width:190px;height:36px;" id="cls-fee-${c.id}" value="${c.tuition_fee}" />
-                  </td>
-                  <td>
-                    <button class="btn btn-sm btn-primary btn-save-cls" data-id="${c.id}" data-name="${esc(c.name)}">Save Fee</button>
-                  </td>
+                  <td><input type="number" min="0" step="100" class="form-control cls-inp" data-id="${c.id}" style="max-width:130px;height:36px;" id="cls-t1-${c.id}" value="${c.term1_fee}" /></td>
+                  <td><input type="number" min="0" step="100" class="form-control cls-inp" data-id="${c.id}" style="max-width:130px;height:36px;" id="cls-t2-${c.id}" value="${c.term2_fee}" /></td>
+                  <td><input type="number" min="0" step="100" class="form-control cls-inp" data-id="${c.id}" style="max-width:130px;height:36px;" id="cls-t3-${c.id}" value="${c.term3_fee}" /></td>
+                  <td class="num"><strong id="cls-tot-${c.id}">${esc(fmtINR(c.tuition_fee))}</strong></td>
+                  <td><button class="btn btn-sm btn-primary btn-save-cls" data-id="${c.id}" data-name="${esc(c.name)}">Save Terms</button></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -439,19 +727,31 @@ window.AdminModule = (function () {
       </div>
     `;
 
+    container.querySelectorAll(".cls-inp").forEach((inp) => {
+      inp.oninput = () => {
+        const cid = inp.dataset.id;
+        const tot = Number(container.querySelector(`#cls-t1-${cid}`).value || 0)
+          + Number(container.querySelector(`#cls-t2-${cid}`).value || 0)
+          + Number(container.querySelector(`#cls-t3-${cid}`).value || 0);
+        container.querySelector(`#cls-tot-${cid}`).textContent = fmtINR(tot);
+      };
+    });
+
     container.querySelectorAll(".btn-save-cls").forEach((btn) => {
       btn.onclick = async () => {
         const cid = btn.dataset.id;
         const cname = btn.dataset.name;
-        const fee = Number(container.querySelector(`#cls-fee-${cid}`).value);
-        if (isNaN(fee) || fee < 0) {
-          toast("Fee must be a non-negative number.", "warning");
+        const t1 = Number(container.querySelector(`#cls-t1-${cid}`).value);
+        const t2 = Number(container.querySelector(`#cls-t2-${cid}`).value);
+        const t3 = Number(container.querySelector(`#cls-t3-${cid}`).value);
+        if ([t1, t2, t3].some((v) => isNaN(v) || v < 0)) {
+          toast("Term fees must be non-negative numbers.", "warning");
           return;
         }
         btn.disabled = true;
         try {
-          await API.put(`/api/classes/${cid}`, { tuition_fee: fee });
-          toast(`${cname} annual tuition fee updated to ${fmtINR(fee)}!`, "success");
+          const res = await API.put(`/api/classes/${cid}`, { term1_fee: t1, term2_fee: t2, term3_fee: t3 });
+          toast(`${cname} saved! Annual Total: ${fmtINR(res.tuition_fee)}`, "success");
           App.refreshBackupChip();
         } catch (err) {
           toast(err.message, "error");
@@ -489,9 +789,7 @@ window.AdminModule = (function () {
               <label>Annual Route Fee (₹) <span class="req">*</span></label>
               <input type="number" id="new-route-fee" class="form-control" min="0" step="100" placeholder="e.g. 8500" required />
             </div>
-            <div>
-              <button type="submit" class="btn btn-primary btn-lg" style="width:100%;">+ Add Bus Route</button>
-            </div>
+            <div><button type="submit" class="btn btn-primary btn-lg" style="width:100%;">+ Add Bus Route</button></div>
           </form>
         </div>
       </div>
@@ -500,9 +798,7 @@ window.AdminModule = (function () {
         <div class="card-header"><h3>Active Bus Routes (${state.routes.length})</h3></div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead>
-              <tr><th>Route Name</th><th class="num">Annual Fee</th><th class="center">Students Assigned</th><th>Actions</th></tr>
-            </thead>
+            <thead><tr><th>Route Name</th><th class="num">Annual Fee</th><th class="center">Students Assigned</th><th>Actions</th></tr></thead>
             <tbody>
               ${state.routes.map((r) => `
                 <tr>
@@ -523,12 +819,12 @@ window.AdminModule = (function () {
 
     container.querySelector("#form-add-route").onsubmit = async (e) => {
       e.preventDefault();
-      const name = container.querySelector("#new-route-name").value.trim();
-      const fee = Number(container.querySelector("#new-route-fee").value);
       try {
-        await API.post("/api/routes", { route_name: name, annual_fee: fee });
-        toast(`Added bus route '${name}'!`, "success");
-        App.refreshBackupChip();
+        await API.post("/api/routes", {
+          route_name: container.querySelector("#new-route-name").value.trim(),
+          annual_fee: Number(container.querySelector("#new-route-fee").value),
+        });
+        toast("Bus route added!", "success");
         render(container, "routes");
       } catch (err) {
         toast(err.message, "error");
@@ -541,33 +837,19 @@ window.AdminModule = (function () {
         showModal({
           title: "Edit Bus Route",
           bodyHtml: `
-            <div class="form-group mb-3">
-              <label>Route Name</label>
-              <input id="edit-rname" class="form-control" value="${esc(route.route_name)}" />
-            </div>
-            <div class="form-group">
-              <label>Annual Route Fee (₹)</label>
-              <input id="edit-rfee" type="number" min="0" class="form-control" value="${route.annual_fee}" />
-            </div>
+            <div class="form-group mb-3"><label>Route Name</label><input id="edit-rname" class="form-control" value="${esc(route.route_name)}" /></div>
+            <div class="form-group"><label>Annual Route Fee (₹)</label><input id="edit-rfee" type="number" min="0" class="form-control" value="${route.annual_fee}" /></div>
           `,
-          footerHtml: `
-            <button class="btn btn-outline" id="er-cancel">Cancel</button>
-            <button class="btn btn-primary" id="er-save">Save Changes</button>
-          `,
+          footerHtml: `<button class="btn btn-outline" onclick="Utils.closeModal()">Cancel</button><button class="btn btn-primary" id="er-save">Save Changes</button>`,
           onOpen: (root, close) => {
-            root.querySelector("#er-cancel").onclick = close;
             root.querySelector("#er-save").onclick = async () => {
-              try {
-                await API.put(`/api/routes/${route.id}`, {
-                  route_name: root.querySelector("#edit-rname").value.trim(),
-                  annual_fee: Number(root.querySelector("#edit-rfee").value),
-                });
-                toast("Bus route updated!", "success");
-                close();
-                render(container, "routes");
-              } catch (err) {
-                toast(err.message, "error");
-              }
+              await API.put(`/api/routes/${route.id}`, {
+                route_name: root.querySelector("#edit-rname").value.trim(),
+                annual_fee: Number(root.querySelector("#edit-rfee").value),
+              });
+              toast("Bus route updated!", "success");
+              close();
+              render(container, "routes");
             };
           },
         });
@@ -576,15 +858,12 @@ window.AdminModule = (function () {
 
     container.querySelectorAll(".btn-del-route").forEach((btn) => {
       btn.onclick = () => {
-        const rid = btn.dataset.id;
-        const rname = btn.dataset.name;
-        const cnt = Number(btn.dataset.count);
         confirmDialog({
           title: "Delete Bus Route?",
-          messageHtml: `Are you sure you want to delete <strong>${esc(rname)}</strong>?${cnt > 0 ? `<br/><span class="text-red">${cnt} active student(s) currently assigned to this route will be changed to "None" (₹0 transport fee).</span>` : ""}`,
+          messageHtml: `Are you sure you want to delete <strong>${esc(btn.dataset.name)}</strong>?`,
           confirmText: "Delete Route",
           onConfirm: async () => {
-            await API.del(`/api/routes/${rid}`);
+            await API.del(`/api/routes/${btn.dataset.id}`);
             toast("Bus route deleted.", "success");
             render(container, "routes");
           },
@@ -594,58 +873,46 @@ window.AdminModule = (function () {
   }
 
   // -----------------------------------------------------------------------
-  // RECEIPT RECOVERY / MISTAKE CORRECTION
+  // RECEIPT RECOVERY
   // -----------------------------------------------------------------------
   async function renderRecovery(container) {
     const recent = await API.get("/api/payments?limit=20");
-
     container.innerHTML = `
       <div class="dash-header">
         <div class="dash-header-left">
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
           <div>
             <h2>Receipt Recovery / Mistake Correction</h2>
-            <p>Enter any Receipt Number to view, correct/edit amounts, or void/cancel. All changes are audit-logged &amp; synced to Excel.</p>
+            <p>Search any Receipt Number to view, correct, or void/cancel. All edits are audit-logged &amp; synced to Excel.</p>
           </div>
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-body">
-          <form id="form-lookup-rcpt" class="lookup-bar">
-            <input type="text" id="rcpt-search-input" class="lookup-input" placeholder="Enter Receipt No. (e.g. RCT-0001)" value="${esc(state.recoveryQuery)}" />
-            <button type="submit" class="btn btn-primary btn-lg">${icons.search} Load Receipt</button>
-          </form>
-        </div>
-      </div>
-
+      <div class="card"><div class="card-body">
+        <form id="form-lookup-rcpt" class="lookup-bar">
+          <input type="text" id="rcpt-search-input" class="lookup-input" placeholder="Enter Receipt No. (e.g. RCT-0001)" value="${esc(state.recoveryQuery)}" />
+          <button type="submit" class="btn btn-primary btn-lg">${icons.search} Load Receipt</button>
+        </form>
+      </div></div>
       <div id="recovery-detail"></div>
-
       <div class="card">
-        <div class="card-header"><h3>Recent Receipts (Click to Load)</h3></div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr><th>Receipt No.</th><th>Date</th><th>Student</th><th>Class</th><th class="num">Amount</th><th class="num">Discount</th><th>Mode</th><th>Collected By</th><th class="center">Status</th><th></th></tr>
-            </thead>
-            <tbody>
-              ${recent.map((p) => `
-                <tr>
-                  <td><span class="code-chip">${esc(p.receipt_no)}</span></td>
-                  <td class="no-wrap">${esc(fmtDate(p.payment_date))}</td>
-                  <td><strong>${esc(p.student_name)}</strong> <span class="form-hint">(${esc(p.student_code)})</span></td>
-                  <td class="no-wrap">${esc(p.class_name)}</td>
-                  <td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td>
-                  <td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td>
-                  <td>${esc(p.payment_mode)}</td>
-                  <td>${esc(p.collected_by_name)}</td>
-                  <td class="center">${statusBadge(p.status)}</td>
-                  <td><button class="btn btn-sm btn-soft-primary btn-pick-rcpt" data-no="${esc(p.receipt_no)}">Open</button></td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
-        </div>
+        <div class="card-header"><h3>Recent Receipts</h3></div>
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>Receipt No.</th><th>Date</th><th>Student</th><th>Class</th><th class="num">Amount</th><th class="num">Discount</th><th>Mode</th><th>Collected By</th><th class="center">Status</th><th></th></tr></thead>
+          <tbody>
+            ${recent.map((p) => `<tr>
+              <td><span class="code-chip">${esc(p.receipt_no)}</span></td>
+              <td class="no-wrap">${esc(fmtDate(p.payment_date))}</td>
+              <td><strong>${esc(p.student_name)}</strong> (${esc(p.student_code)})</td>
+              <td class="no-wrap">${esc(p.class_name)}</td>
+              <td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td>
+              <td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td>
+              <td>${esc(p.payment_mode)}</td>
+              <td>${esc(p.collected_by_name)}</td>
+              <td class="center">${statusBadge(p.status)}</td>
+              <td><button class="btn btn-sm btn-soft-primary btn-pick-rcpt" data-no="${esc(p.receipt_no)}">Open</button></td>
+            </tr>`).join("")}
+          </tbody>
+        </table></div>
       </div>
     `;
 
@@ -656,382 +923,169 @@ window.AdminModule = (function () {
       const box = container.querySelector("#recovery-detail");
       try {
         const data = await API.get(`/api/payments/receipt/${encodeURIComponent(clean)}`);
-        state.recoveryData = data;
         const p = data.payment;
         const l = data.ledger || {};
-
         box.innerHTML = `
           <div class="card">
             <div class="card-header">
               <h3>Receipt ${esc(p.receipt_no)} &mdash; ${statusBadge(p.status)}</h3>
               <div class="flex-gap">
-                <a class="btn btn-sm btn-outline" href="/api/payments/receipt/${encodeURIComponent(p.receipt_no)}/pdf?download=1" target="_blank">${icons.download} Download PDF</a>
+                <a class="btn btn-sm btn-outline" href="/api/payments/receipt/${encodeURIComponent(p.receipt_no)}/pdf?download=1" target="_blank">${icons.download} PDF</a>
                 <button class="btn btn-sm btn-outline" id="btn-rec-print">${icons.printer} Print Dual Copy</button>
-                ${p.status !== "Voided" ? `<button class="btn btn-sm btn-danger" id="btn-rec-void">Void / Cancel Receipt</button>` : ""}
+                ${p.status !== "Voided" ? `<button class="btn btn-sm btn-danger" id="btn-rec-void">Void / Cancel</button>` : ""}
               </div>
             </div>
             <div class="card-body">
-              <div class="student-banner">
-                <div class="student-banner-item"><div class="lbl">Student</div><div class="val">${esc(p.student_name)} (${esc(p.student_code)})</div></div>
-                <div class="student-banner-item"><div class="lbl">Class</div><div class="val">${esc(p.class_name)}</div></div>
-                <div class="student-banner-item"><div class="lbl">Collected By</div><div class="val">${esc(p.collected_by_name)}</div></div>
-                <div class="student-banner-item"><div class="lbl">Date &amp; Time</div><div class="val">${esc(fmtDate(p.payment_date))}, ${esc((p.payment_time || "").slice(0, 5))}</div></div>
-                <div class="student-banner-item"><div class="lbl">Student Balance Now</div><div class="val ${Number(l.remaining_balance) > 0 ? "text-red" : "text-green"}">${esc(fmtINR(l.remaining_balance || 0))}</div></div>
-              </div>
-
               <form id="form-edit-rcpt">
                 <div class="form-grid">
-                  <div class="form-group">
-                    <label>Fee Type</label>
-                    <select id="ed-ftype" class="form-control">
-                      <option value="Tuition Fee" ${p.fee_type === "Tuition Fee" ? "selected" : ""}>Tuition Fee</option>
-                      <option value="Transport Fee" ${p.fee_type === "Transport Fee" ? "selected" : ""}>Transport Fee</option>
-                      <option value="Both" ${p.fee_type === "Both" ? "selected" : ""}>Both</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label>Tuition Paid (₹)</label>
-                    <input id="ed-tpaid" type="number" min="0" step="0.01" class="form-control" value="${p.tuition_paid}" />
-                  </div>
-                  <div class="form-group">
-                    <label>Transport Paid (₹)</label>
-                    <input id="ed-trpaid" type="number" min="0" step="0.01" class="form-control" value="${p.transport_paid}" />
-                  </div>
-                  <div class="form-group">
-                    <label>Discount (₹)</label>
-                    <input id="ed-disc" type="number" min="0" step="0.01" class="form-control" value="${p.discount_amount}" />
-                  </div>
-                  <div class="form-group">
-                    <label>Payment Mode</label>
-                    <select id="ed-mode" class="form-control">
-                      ${["Cash", "UPI", "Bank Transfer", "Cheque", "Card"].map((m) => `<option value="${m}" ${p.payment_mode === m ? "selected" : ""}>${m}</option>`).join("")}
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label>Reference / UPI / Cheque No.</label>
-                    <input id="ed-ref" class="form-control" value="${esc(p.payment_reference)}" />
-                  </div>
-                  <div class="form-group">
-                    <label>Discount Reason</label>
-                    <input id="ed-dreason" class="form-control" value="${esc(p.discount_reason)}" />
-                  </div>
-                  <div class="form-group">
-                    <label>Correction / Recovery Reason <span class="req">*</span></label>
-                    <input id="ed-note" class="form-control" placeholder="e.g. Wrong amount entered" required />
-                  </div>
+                  <div class="form-group"><label>Fee Type</label><select id="ed-ftype" class="form-control"><option value="Tuition Fee" ${p.fee_type === "Tuition Fee" ? "selected" : ""}>Tuition Fee</option><option value="Transport Fee" ${p.fee_type === "Transport Fee" ? "selected" : ""}>Transport Fee</option><option value="Both" ${p.fee_type === "Both" ? "selected" : ""}>Both</option></select></div>
+                  <div class="form-group"><label>Tuition Paid (₹)</label><input id="ed-tpaid" type="number" min="0" step="0.01" class="form-control" value="${p.tuition_paid}" /></div>
+                  <div class="form-group"><label>Transport Paid (₹)</label><input id="ed-trpaid" type="number" min="0" step="0.01" class="form-control" value="${p.transport_paid}" /></div>
+                  <div class="form-group"><label>Discount (₹)</label><input id="ed-disc" type="number" min="0" step="0.01" class="form-control" value="${p.discount_amount}" /></div>
+                  <div class="form-group"><label>Payment Mode</label><select id="ed-mode" class="form-control">${["Cash","UPI","Bank Transfer","Cheque","Card"].map((m) => `<option value="${m}" ${p.payment_mode === m ? "selected" : ""}>${m}</option>`).join("")}</select></div>
+                  <div class="form-group"><label>Ref / Cheque No.</label><input id="ed-ref" class="form-control" value="${esc(p.payment_reference)}" /></div>
+                  <div class="form-group"><label>Discount Reason</label><input id="ed-dreason" class="form-control" value="${esc(p.discount_reason)}" /></div>
+                  <div class="form-group"><label>Correction Reason <span class="req">*</span></label><input id="ed-note" class="form-control" placeholder="Why corrected?" required /></div>
                 </div>
-                <div class="mt-3 flex-gap">
-                  <button type="submit" class="btn btn-primary">Save Correction &amp; Mark Recovered</button>
-                  <span class="form-hint">Saving updates student balance, regenerates PDF, logs old vs new values &amp; updates Excel backup.</span>
-                </div>
+                <button type="submit" class="btn btn-primary mt-3">Save Correction &amp; Mark Recovered</button>
               </form>
-
-              ${data.audit_logs.length ? `
-                <div class="mt-3">
-                  <h4 style="margin:14px 0 8px;font-size:13.5px;">Receipt Modification Audit History</h4>
-                  <table class="data-table">
-                    <thead><tr><th>When</th><th>Action</th><th>By</th><th>Old Value</th><th>New Value</th><th>Reason</th></tr></thead>
-                    <tbody>
-                      ${data.audit_logs.map((a) => `
-                        <tr>
-                          <td class="no-wrap">${esc(fmtDateTime(a.performed_at))}</td>
-                          <td><strong>${esc(a.action)}</strong></td>
-                          <td>${esc(a.performed_by)}</td>
-                          <td style="font-size:11.5px;"><code>${esc(a.old_value || "-")}</code></td>
-                          <td style="font-size:11.5px;"><code>${esc(a.new_value || "-")}</code></td>
-                          <td>${esc(a.reason || "")}</td>
-                        </tr>
-                      `).join("")}
-                    </tbody>
-                  </table>
-                </div>
-              ` : ""}
             </div>
           </div>
         `;
-
         box.querySelector("#btn-rec-print").onclick = () => PrintTemplates.printDualReceipt(p, l, data.settings);
-
         const voidBtn = box.querySelector("#btn-rec-void");
         if (voidBtn) {
           voidBtn.onclick = () => {
             showModal({
-              title: `Void / Cancel Receipt ${p.receipt_no}?`,
-              bodyHtml: `
-                <div class="alert alert-danger">Voiding this receipt reverses <strong>${esc(fmtINR(p.amount_paid))}</strong> from ${esc(p.student_name)}'s paid total and stamps the PDF as <strong>VOIDED</strong>.</div>
-                <div class="form-group">
-                  <label>Reason for cancellation <span class="req">*</span></label>
-                  <input id="void-reason" class="form-control" placeholder="e.g. Duplicate entry / cheque bounced" />
-                </div>
-              `,
-              footerHtml: `
-                <button class="btn btn-outline" id="vd-cancel">Cancel</button>
-                <button class="btn btn-danger" id="vd-ok">Confirm Void Receipt</button>
-              `,
+              title: `Void Receipt ${p.receipt_no}?`,
+              bodyHtml: `<div class="form-group"><label>Reason</label><input id="void-reason" class="form-control" placeholder="Duplicate / Cheque bounced" /></div>`,
+              footerHtml: `<button class="btn btn-outline" onclick="Utils.closeModal()">Cancel</button><button class="btn btn-danger" id="vd-ok">Void Receipt</button>`,
               onOpen: (root, close) => {
-                root.querySelector("#vd-cancel").onclick = close;
                 root.querySelector("#vd-ok").onclick = async () => {
-                  const reason = root.querySelector("#void-reason").value.trim() || "Voided by Admin";
-                  await API.post(`/api/payments/receipt/${encodeURIComponent(p.receipt_no)}/void`, { reason });
-                  toast(`Receipt ${p.receipt_no} voided & Excel backup updated.`, "success");
+                  await API.post(`/api/payments/receipt/${encodeURIComponent(p.receipt_no)}/void`, { reason: root.querySelector("#void-reason").value.trim() });
+                  toast("Receipt voided!", "success");
                   close();
-                  App.refreshBackupChip();
                   loadReceipt(p.receipt_no);
                 };
               },
             });
           };
         }
-
         box.querySelector("#form-edit-rcpt").onsubmit = async (e) => {
           e.preventDefault();
-          try {
-            await API.put(`/api/payments/receipt/${encodeURIComponent(p.receipt_no)}`, {
-              fee_type: box.querySelector("#ed-ftype").value,
-              tuition_paid: Number(box.querySelector("#ed-tpaid").value),
-              transport_paid: Number(box.querySelector("#ed-trpaid").value),
-              discount_amount: Number(box.querySelector("#ed-disc").value),
-              discount_reason: box.querySelector("#ed-dreason").value.trim(),
-              payment_mode: box.querySelector("#ed-mode").value,
-              payment_reference: box.querySelector("#ed-ref").value.trim(),
-              modify_note: box.querySelector("#ed-note").value.trim(),
-            });
-            toast(`Receipt ${p.receipt_no} corrected & balances recalculated!`, "success");
-            App.refreshBackupChip();
-            loadReceipt(p.receipt_no);
-          } catch (err) {
-            toast(err.message, "error");
-          }
+          await API.put(`/api/payments/receipt/${encodeURIComponent(p.receipt_no)}`, {
+            fee_type: box.querySelector("#ed-ftype").value,
+            tuition_paid: Number(box.querySelector("#ed-tpaid").value),
+            transport_paid: Number(box.querySelector("#ed-trpaid").value),
+            discount_amount: Number(box.querySelector("#ed-disc").value),
+            discount_reason: box.querySelector("#ed-dreason").value.trim(),
+            payment_mode: box.querySelector("#ed-mode").value,
+            payment_reference: box.querySelector("#ed-ref").value.trim(),
+            modify_note: box.querySelector("#ed-note").value.trim(),
+          });
+          toast("Receipt corrected & recalculated!", "success");
+          loadReceipt(p.receipt_no);
         };
       } catch (err) {
         box.innerHTML = `<div class="alert alert-danger">${esc(err.message)}</div>`;
       }
     }
 
-    container.querySelector("#form-lookup-rcpt").onsubmit = (e) => {
-      e.preventDefault();
-      loadReceipt(container.querySelector("#rcpt-search-input").value);
-    };
-    container.querySelectorAll(".btn-pick-rcpt").forEach((btn) => {
-      btn.onclick = () => {
-        container.querySelector("#rcpt-search-input").value = btn.dataset.no;
-        loadReceipt(btn.dataset.no);
-      };
-    });
+    container.querySelector("#form-lookup-rcpt").onsubmit = (e) => { e.preventDefault(); loadReceipt(container.querySelector("#rcpt-search-input").value); };
+    container.querySelectorAll(".btn-pick-rcpt").forEach((b) => { b.onclick = () => { container.querySelector("#rcpt-search-input").value = b.dataset.no; loadReceipt(b.dataset.no); }; });
     if (state.recoveryQuery) loadReceipt(state.recoveryQuery);
   }
 
   // -----------------------------------------------------------------------
-  // DAILY COLLECTION SUMMARY (By Accountant 1 / Accountant 2 / Combined)
+  // DAILY SUMMARY
   // -----------------------------------------------------------------------
   async function renderDailySummary(container) {
     const report = await API.get(`/api/payments/daily?date=${encodeURIComponent(state.dailyDate)}&accountant=${encodeURIComponent(state.dailyAcc)}`);
-
     container.innerHTML = `
       <div class="dash-header">
         <div class="dash-header-left">
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
-          <div>
-            <h2>Daily Collection Summary</h2>
-            <p>View collections by Accountant 1, Accountant 2, and combined total for ${esc(fmtDate(report.date))}</p>
-          </div>
+          <div><h2>Daily Collection Summary</h2><p>${esc(fmtDate(report.date))}</p></div>
         </div>
         <div class="dash-actions">
           <input type="date" id="adm-daily-date" class="form-control" value="${esc(state.dailyDate)}" style="height:38px;" />
           <select id="adm-daily-acc" class="form-control" style="height:38px;">
-            <option value="">All Accountants (Combined)</option>
+            <option value="">All Accountants</option>
             <option value="accountant1" ${state.dailyAcc === "accountant1" ? "selected" : ""}>Accountant 1</option>
             <option value="accountant2" ${state.dailyAcc === "accountant2" ? "selected" : ""}>Accountant 2</option>
-            <option value="admin" ${state.dailyAcc === "admin" ? "selected" : ""}>Principal (Admin)</option>
           </select>
           <button class="btn btn-primary" id="btn-adm-daily-print">${icons.printer} Print Report (A4)</button>
         </div>
       </div>
-
       <div class="kpi-grid">
         <div class="kpi-card"><div class="kpi-label">Tuition Collected</div><div class="kpi-value">${esc(fmtINR(report.tuition_total))}</div></div>
         <div class="kpi-card navy"><div class="kpi-label">Transport Collected</div><div class="kpi-value">${esc(fmtINR(report.transport_total))}</div></div>
-        <div class="kpi-card amber"><div class="kpi-label">Discounts Applied</div><div class="kpi-value">${esc(fmtINR(report.discount_total))}</div></div>
-        <div class="kpi-card green"><div class="kpi-label">Grand Total (${report.receipt_count} Receipts)</div><div class="kpi-value" style="color:var(--green-text);">${esc(fmtINR(report.grand_total))}</div></div>
+        <div class="kpi-card amber"><div class="kpi-label">Discounts</div><div class="kpi-value">${esc(fmtINR(report.discount_total))}</div></div>
+        <div class="kpi-card green"><div class="kpi-label">Grand Total (${report.receipt_count})</div><div class="kpi-value" style="color:var(--green-text);">${esc(fmtINR(report.grand_total))}</div></div>
       </div>
-
-      <div class="card">
-        <div class="card-header"><h3>Accountant-Wise Breakdown</h3></div>
-        <div class="card-body">
-          <div class="fee-summary-strip">
-            ${report.by_accountant.map((a) => `
-              <div class="fee-box">
-                <div class="lbl">${esc(a.display_name)} (${esc(a.username)})</div>
-                <div class="val" style="color:var(--green-text);">${esc(fmtINR(a.grand_total))}</div>
-                <div class="form-hint">Tuition: ${esc(fmtINR(a.tuition_total))} &bull; Bus: ${esc(fmtINR(a.transport_total))} &bull; ${a.receipt_count} receipts</div>
-              </div>
-            `).join("") || `<div class="text-muted">No collections recorded on ${esc(fmtDate(report.date))}.</div>`}
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header"><h3>Transactions on ${esc(fmtDate(report.date))}</h3></div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr><th>Time</th><th>Receipt No.</th><th>Code</th><th>Student Name</th><th>Class</th><th>Fee Type</th><th class="num">Amount</th><th class="num">Discount</th><th>Mode</th><th>Collected By</th><th class="center">Status</th></tr>
-            </thead>
-            <tbody>
-              ${report.payments.map((p) => `
-                <tr>
-                  <td>${esc((p.payment_time || "").slice(0, 5))}</td>
-                  <td><span class="code-chip">${esc(p.receipt_no)}</span></td>
-                  <td>${esc(p.student_code)}</td>
-                  <td><strong>${esc(p.student_name)}</strong></td>
-                  <td>${esc(p.class_name)}</td>
-                  <td>${esc(p.fee_type)}</td>
-                  <td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td>
-                  <td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td>
-                  <td>${esc(p.payment_mode)}</td>
-                  <td>${esc(p.collected_by_name)}</td>
-                  <td class="center">${statusBadge(p.status)}</td>
-                </tr>
-              `).join("") || `<tr><td colspan="11" class="center text-muted" style="padding:26px;">No payments recorded for this filter.</td></tr>`}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <div class="card"><div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Time</th><th>Receipt No.</th><th>Code</th><th>Student Name</th><th>Class</th><th>Fee Type</th><th class="num">Amount</th><th class="num">Discount</th><th>Mode</th><th>Collected By</th><th class="center">Status</th></tr></thead>
+        <tbody>${report.payments.map((p) => `<tr><td>${esc((p.payment_time || "").slice(0, 5))}</td><td><span class="code-chip">${esc(p.receipt_no)}</span></td><td>${esc(p.student_code)}</td><td><strong>${esc(p.student_name)}</strong></td><td>${esc(p.class_name)}</td><td>${esc(p.fee_type)}</td><td class="num"><strong>${esc(fmtINR(p.amount_paid))}</strong></td><td class="num text-amber">${esc(fmtINR(p.discount_amount))}</td><td>${esc(p.payment_mode)}</td><td>${esc(p.collected_by_name)}</td><td class="center">${statusBadge(p.status)}</td></tr>`).join("") || `<tr><td colspan="11" class="center text-muted" style="padding:24px;">No payments on this date.</td></tr>`}</tbody>
+      </table></div></div>
     `;
-
     container.querySelector("#adm-daily-date").onchange = (e) => { state.dailyDate = e.target.value; renderDailySummary(container); };
     container.querySelector("#adm-daily-acc").onchange = (e) => { state.dailyAcc = e.target.value; renderDailySummary(container); };
     container.querySelector("#btn-adm-daily-print").onclick = () => PrintTemplates.printDailyReport(report, App.getSettings());
   }
 
   // -----------------------------------------------------------------------
-  // SETTINGS, USER ACCOUNTS & AUDIT LOG
+  // SETTINGS & AUDIT
   // -----------------------------------------------------------------------
   async function renderSettingsAudit(container) {
-    const [users, logs] = await Promise.all([
-      API.get("/api/admin/users"),
-      API.get("/api/admin/audit-logs"),
-    ]);
+    const [users, logs] = await Promise.all([API.get("/api/admin/users"), API.get("/api/admin/audit-logs")]);
     const s = App.getSettings();
-
     container.innerHTML = `
-      <div class="dash-header">
-        <div class="dash-header-left">
-          <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
-          <div>
-            <h2>School Settings, Staff Logins &amp; Audit Log</h2>
-            <p>Update receipt header details, reset staff passwords, and inspect all system changes.</p>
-          </div>
-        </div>
-      </div>
-
+      <div class="dash-header"><div class="dash-header-left"><img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" /><div><h2>School Settings, Staff Logins &amp; Audit Log</h2></div></div></div>
       <div class="grid-2">
-        <div class="card">
-          <div class="card-header"><h3>School Details (Shown on Receipts &amp; Reports)</h3></div>
-          <div class="card-body">
-            <form id="form-school-settings">
-              <div class="form-group mb-2"><label>School Name</label><input id="set-name" class="form-control" value="${esc(s.school_name || "")}" /></div>
-              <div class="form-group mb-2"><label>Subtitle / Tagline</label><input id="set-sub" class="form-control" value="${esc(s.school_subtitle || "")}" /></div>
-              <div class="form-group mb-2"><label>Address</label><input id="set-addr" class="form-control" value="${esc(s.school_address || "")}" /></div>
-              <div class="form-group mb-2"><label>Phone Numbers</label><input id="set-phone" class="form-control" value="${esc(s.school_phone || "")}" /></div>
-              <div class="form-group mb-3"><label>Current Academic Year</label><input id="set-year" class="form-control" value="${esc(s.academic_year || "")}" /></div>
-              <button type="submit" class="btn btn-primary">Save School Details</button>
-            </form>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header"><h3>4 Staff Login Accounts</h3></div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead><tr><th>Username</th><th>Display Name</th><th>Role</th><th>Action</th></tr></thead>
-              <tbody>
-                ${users.map((u) => `
-                  <tr>
-                    <td><span class="code-chip">${esc(u.username)}</span></td>
-                    <td><strong>${esc(u.display_name)}</strong></td>
-                    <td>${statusBadge(u.role.toUpperCase())}</td>
-                    <td><button class="btn btn-sm btn-outline btn-edit-user" data-id="${u.id}" data-uname="${esc(u.username)}" data-dname="${esc(u.display_name)}">Reset Password</button></td>
-                  </tr>
-                `).join("")}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <div class="card"><div class="card-header"><h3>School Details</h3></div><div class="card-body">
+          <form id="form-school-settings">
+            <div class="form-group mb-2"><label>School Name</label><input id="set-name" class="form-control" value="${esc(s.school_name || "")}" /></div>
+            <div class="form-group mb-2"><label>Subtitle</label><input id="set-sub" class="form-control" value="${esc(s.school_subtitle || "")}" /></div>
+            <div class="form-group mb-2"><label>Address</label><input id="set-addr" class="form-control" value="${esc(s.school_address || "")}" /></div>
+            <div class="form-group mb-2"><label>Phone</label><input id="set-phone" class="form-control" value="${esc(s.school_phone || "")}" /></div>
+            <div class="form-group mb-3"><label>Academic Year</label><input id="set-year" class="form-control" value="${esc(s.academic_year || "")}" /></div>
+            <button type="submit" class="btn btn-primary">Save School Details</button>
+          </form>
+        </div></div>
+        <div class="card"><div class="card-header"><h3>4 Staff Login Accounts</h3></div><div class="table-wrap"><table class="data-table">
+          <thead><tr><th>Username</th><th>Name</th><th>Role</th><th></th></tr></thead>
+          <tbody>${users.map((u) => `<tr><td><span class="code-chip">${esc(u.username)}</span></td><td><strong>${esc(u.display_name)}</strong></td><td>${statusBadge(u.role.toUpperCase())}</td><td><button class="btn btn-sm btn-outline btn-edit-user" data-id="${u.id}" data-uname="${esc(u.username)}" data-dname="${esc(u.display_name)}">Reset PW</button></td></tr>`).join("")}</tbody>
+        </table></div></div>
       </div>
-
-      <div class="card">
-        <div class="card-header"><h3>System Audit Trail (Latest 200 Actions)</h3></div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr><th>Time</th><th>Action</th><th>Ref</th><th>By</th><th>Old Value</th><th>New Value</th><th>Reason</th></tr></thead>
-            <tbody>
-              ${logs.map((l) => `
-                <tr>
-                  <td class="no-wrap">${esc(fmtDateTime(l.performed_at))}</td>
-                  <td><strong>${esc(l.action)}</strong></td>
-                  <td>${esc(l.entity_ref || "-")}</td>
-                  <td>${esc(l.performed_by)}</td>
-                  <td style="font-size:11px;max-width:220px;word-break:break-word;"><code>${esc(l.old_value || "-")}</code></td>
-                  <td style="font-size:11px;max-width:220px;word-break:break-word;"><code>${esc(l.new_value || "-")}</code></td>
-                  <td>${esc(l.reason || "")}</td>
-                </tr>
-              `).join("") || `<tr><td colspan="7" class="center text-muted" style="padding:20px;">No audit logs yet.</td></tr>`}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <div class="card"><div class="card-header"><h3>Audit Trail</h3></div><div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Time</th><th>Action</th><th>Ref</th><th>By</th><th>Old</th><th>New</th><th>Reason</th></tr></thead>
+        <tbody>${logs.map((l) => `<tr><td class="no-wrap">${esc(fmtDateTime(l.performed_at))}</td><td><strong>${esc(l.action)}</strong></td><td>${esc(l.entity_ref || "-")}</td><td>${esc(l.performed_by)}</td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.old_value || "-")}</code></td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.new_value || "-")}</code></td><td>${esc(l.reason || "")}</td></tr>`).join("")}</tbody>
+      </table></div></div>
     `;
-
     container.querySelector("#form-school-settings").onsubmit = async (e) => {
       e.preventDefault();
-      try {
-        const res = await API.put("/api/admin/settings", {
-          school_name: container.querySelector("#set-name").value.trim(),
-          school_subtitle: container.querySelector("#set-sub").value.trim(),
-          school_address: container.querySelector("#set-addr").value.trim(),
-          school_phone: container.querySelector("#set-phone").value.trim(),
-          academic_year: container.querySelector("#set-year").value.trim(),
-        });
-        App.setSettings(res.settings);
-        toast("School details saved!", "success");
-      } catch (err) {
-        toast(err.message, "error");
-      }
+      const res = await API.put("/api/admin/settings", {
+        school_name: container.querySelector("#set-name").value.trim(),
+        school_subtitle: container.querySelector("#set-sub").value.trim(),
+        school_address: container.querySelector("#set-addr").value.trim(),
+        school_phone: container.querySelector("#set-phone").value.trim(),
+        academic_year: container.querySelector("#set-year").value.trim(),
+      });
+      App.setSettings(res.settings);
+      toast("Settings saved!", "success");
     };
-
     container.querySelectorAll(".btn-edit-user").forEach((btn) => {
       btn.onclick = () => {
         showModal({
-          title: `Update Account: ${btn.dataset.uname}`,
-          bodyHtml: `
-            <div class="form-group mb-3">
-              <label>Display Name</label>
-              <input id="eu-name" class="form-control" value="${esc(btn.dataset.dname)}" />
-            </div>
-            <div class="form-group">
-              <label>New Password (leave blank to keep current)</label>
-              <input id="eu-pw" type="password" class="form-control" placeholder="Enter new password" />
-            </div>
-          `,
-          footerHtml: `
-            <button class="btn btn-outline" id="eu-cancel">Cancel</button>
-            <button class="btn btn-primary" id="eu-save">Update Account</button>
-          `,
+          title: `Reset Password: ${btn.dataset.uname}`,
+          bodyHtml: `<div class="form-group mb-2"><label>Display Name</label><input id="eu-name" class="form-control" value="${esc(btn.dataset.dname)}" /></div><div class="form-group"><label>New Password</label><input id="eu-pw" type="password" class="form-control" /></div>`,
+          footerHtml: `<button class="btn btn-outline" onclick="Utils.closeModal()">Cancel</button><button class="btn btn-primary" id="eu-save">Save</button>`,
           onOpen: (root, close) => {
-            root.querySelector("#eu-cancel").onclick = close;
             root.querySelector("#eu-save").onclick = async () => {
-              try {
-                await API.put(`/api/admin/users/${btn.dataset.id}`, {
-                  display_name: root.querySelector("#eu-name").value.trim(),
-                  password: root.querySelector("#eu-pw").value,
-                });
-                toast("Account updated!", "success");
-                close();
-                renderSettingsAudit(container);
-              } catch (err) {
-                toast(err.message, "error");
-              }
+              await API.put(`/api/admin/users/${btn.dataset.id}`, { display_name: root.querySelector("#eu-name").value.trim(), password: root.querySelector("#eu-pw").value });
+              toast("Account updated!", "success");
+              close();
+              renderSettingsAudit(container);
             };
           },
         });

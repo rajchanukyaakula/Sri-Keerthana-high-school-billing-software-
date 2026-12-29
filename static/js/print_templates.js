@@ -242,5 +242,82 @@ window.PrintTemplates = (function () {
     printHtml(html);
   }
 
-  return { renderSingleReceiptHtml, renderDualReceiptHtml, printDualReceipt, printDailyReport, printCallFollowUpSheet };
+  function printHallTickets(data) {
+    const { exam, settings, tickets } = data;
+    if (!tickets || !tickets.length) {
+      window.Utils.toast("No eligible students to print hall tickets for.", "warning");
+      return;
+    }
+    const schoolName = settings.school_name || "Sri Keerthana High School";
+    const schoolAddr = settings.school_address || "";
+
+    const cards = tickets.map((t) => {
+      const subRows = (t.subjects || []).map((sub, i) => `
+        <tr>
+          <td style="text-align:center;">${i + 1}</td>
+          <td><strong>${esc(sub.subject_name)}</strong></td>
+          <td>${esc(sub.exam_date ? fmtDate(sub.exam_date) : "—")}</td>
+          <td>${esc(sub.exam_time || "09:30 AM - 12:30 PM")}</td>
+          <td style="width:90px;"></td>
+        </tr>
+      `).join("") || `<tr><td colspan="5" style="text-align:center;">No subjects configured for this class.</td></tr>`;
+
+      return `
+        <div class="ht-card">
+          <div class="ht-head">
+            <div class="ht-brand">
+              <img src="/assets/school-logo.jpg" alt="Logo" />
+              <div>
+                <div class="ht-school">${esc(schoolName)}</div>
+                <div class="ht-addr">${esc(schoolAddr)} | Year: ${esc(exam.academic_year || settings.academic_year || "")}</div>
+              </div>
+            </div>
+            <div class="ht-badge">
+              <div class="ht-title">EXAM HALL TICKET</div>
+              <div class="ht-exam">${esc(exam.name)} (Term ${exam.term})</div>
+              ${t.approved_exception ? `<div style="font-size:8.5px;font-weight:800;color:#1e40af;margin-top:2px;">PRINCIPAL SPECIAL PERMISSION</div>` : ""}
+            </div>
+          </div>
+
+          <div class="ht-meta-wrap">
+            <div class="ht-meta-grid">
+              <div><strong>Student Name:</strong> ${esc(t.student_name)}</div>
+              <div><strong>Unique Code:</strong> ${esc(t.unique_code)}</div>
+              <div><strong>Parent Name:</strong> ${esc(t.parent_name)}</div>
+              <div><strong>Admission No.:</strong> ${esc(t.admission_number || "—")}</div>
+              <div><strong>Class:</strong> ${esc(t.class_name)}</div>
+              <div><strong>Contact Phone:</strong> ${esc(t.phone)}</div>
+            </div>
+            <div class="ht-photo-box">Affix Student<br/>Passport<br/>Photo</div>
+          </div>
+
+          <table class="print-table">
+            <thead>
+              <tr><th style="width:32px;text-align:center;">#</th><th>Subject</th><th style="width:105px;">Date</th><th style="width:130px;">Time</th><th style="width:90px;">Invigilator Sig.</th></tr>
+            </thead>
+            <tbody>${subRows}</tbody>
+          </table>
+
+          <div class="ht-rules">
+            <strong>Instructions:</strong> 1. Bring this Hall Ticket to every examination session. 2. Report to the exam hall 15 minutes before start time. 3. Maintain discipline; electronic gadgets are strictly prohibited.
+          </div>
+
+          <div class="ht-sigs">
+            <div class="ht-sig">Student Signature</div>
+            <div class="ht-sig">Class Teacher</div>
+            <div class="ht-sig">Principal Signature</div>
+          </div>
+        </div>
+      `;
+    });
+
+    // Pair 2 hall tickets per A4 page
+    const pages = [];
+    for (let i = 0; i < cards.length; i += 2) {
+      pages.push(`<div class="ht-page">${cards[i]}${cards[i + 1] || ""}</div>`);
+    }
+    printHtml(pages.join(""));
+  }
+
+  return { renderSingleReceiptHtml, renderDualReceiptHtml, printDualReceipt, printDailyReport, printCallFollowUpSheet, printHallTickets };
 })();

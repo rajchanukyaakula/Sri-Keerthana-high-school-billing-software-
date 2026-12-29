@@ -71,7 +71,9 @@ def _ensure_receipt_pdf(conn, receipt_no: str) -> tuple[str | None, dict | None,
     pay_d = dict(pay)
     stu = conn.execute(
         """
-        SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+        SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+               c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
+               b.route_name AS bus_route_name
         FROM students s
         JOIN classes c ON c.id = s.class_id
         LEFT JOIN bus_routes b ON b.id = s.bus_route_id
@@ -373,29 +375,49 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             cid = int(m.group(1))
             body = self._read_json()
-            fee = _safe_float(body.get("tuition_fee"), -1)
-            if fee < 0:
-                self._send_error("Tuition fee cannot be negative.", 400)
-                return
             cls = conn.execute("SELECT * FROM classes WHERE id=?", (cid,)).fetchone()
             if not cls:
                 self._send_error("Class not found.", 404)
                 return
-            old_fee = float(cls["tuition_fee"])
+            if any(k in body for k in ("term1_fee", "term2_fee", "term3_fee")):
+                t1 = _safe_float(body.get("term1_fee"), float(cls["term1_fee"]))
+                t2 = _safe_float(body.get("term2_fee"), float(cls["term2_fee"]))
+                t3 = _safe_float(body.get("term3_fee"), float(cls["term3_fee"]))
+                if t1 < 0 or t2 < 0 or t3 < 0:
+                    self._send_error("Term fees cannot be negative.", 400)
+                    return
+                fee = round(t1 + t2 + t3, 2)
+            else:
+                fee = _safe_float(body.get("tuition_fee"), -1)
+                if fee < 0:
+                    self._send_error("Tuition fee cannot be negative.", 400)
+                    return
+                t1, t2, t3 = db.split_fee_into_terms(fee)
+
+            old_val = {
+                "term1_fee": float(cls["term1_fee"]),
+                "term2_fee": float(cls["term2_fee"]),
+                "term3_fee": float(cls["term3_fee"]),
+                "tuition_fee": float(cls["tuition_fee"]),
+            }
+            new_val = {"term1_fee": t1, "term2_fee": t2, "term3_fee": t3, "tuition_fee": fee}
             with db._db_lock:
-                conn.execute("UPDATE classes SET tuition_fee=? WHERE id=?", (fee, cid))
+                conn.execute(
+                    "UPDATE classes SET tuition_fee=?, term1_fee=?, term2_fee=?, term3_fee=? WHERE id=?",
+                    (fee, t1, t2, t3, cid),
+                )
                 conn.execute(
                     "UPDATE students SET tuition_fee_annual=?, updated_at=? WHERE class_id=? AND status='Active'",
                     (fee, db.now_iso(), cid),
                 )
                 db.log_audit(
                     conn, "UPDATE_CLASS_FEE", "class", cid, cls["name"],
-                    {"tuition_fee": old_fee}, {"tuition_fee": fee},
-                    body.get("reason") or "Annual tuition fee update", user
+                    old_val, new_val,
+                    body.get("reason") or "3-term tuition fee update", user
                 )
                 conn.commit()
             _trigger_backup()
-            self._send_json({"ok": True, "id": cid, "tuition_fee": fee})
+            self._send_json({"ok": True, "id": cid, "tuition_fee": fee, "term1_fee": t1, "term2_fee": t2, "term3_fee": t3})
             return
 
         # ---------- Bus Routes ----------
@@ -545,6 +567,7 @@ class AppHandler(BaseHTTPRequestHandler):
             row = conn.execute(
                 """
                 SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+                       c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
                        b.route_name AS bus_route_name
                 FROM students s
                 JOIN classes c ON c.id = s.class_id
@@ -580,6 +603,7 @@ class AppHandler(BaseHTTPRequestHandler):
             cid = query.get("class_id")
             rid = query.get("route_id")
             fee_status = query.get("fee_status")
+            bracket = query.get("bracket")
             q = (query.get("q") or "").strip().lower()
 
             if cid and cid.isdigit():
@@ -594,6 +618,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 students = [s for s in students if s["remaining_balance"] > 0.009]
             elif fee_status in ("Paid", "Partial", "Pending"):
                 students = [s for s in students if s["fee_status"] == fee_status]
+            if bracket in ("below_25", "25_50", "50_75", "75_100"):
+                students = [s for s in students if s["paid_bracket"] == bracket]
             if q:
                 students = [
                     s for s in students
@@ -602,6 +628,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     or q in (s["parent_name"] or "").lower()
                     or q in (s["phone"] or "").lower()
                     or q in (s["class_name"] or "").lower()
+                    or q in (s.get("admission_number") or "").lower()
+                    or q in (s.get("aadhar_number") or "").lower()
                 ]
             self._send_json(students)
             return
@@ -617,6 +645,15 @@ class AppHandler(BaseHTTPRequestHandler):
             class_id = body.get("class_id")
             phone = (body.get("phone") or "").strip()
             route_id = body.get("bus_route_id")
+            aadhar = (body.get("aadhar_number") or "").strip()
+            admission_no = (body.get("admission_number") or "").strip()
+            req_tuition_conc = 1 if body.get("request_concession_tuition") else 0
+            req_transport_conc = 1 if body.get("request_concession_transport") else 0
+            conc_reason = (body.get("concession_reason") or "").strip()
+
+            if (req_tuition_conc or req_transport_conc) and not conc_reason:
+                self._send_error("Please write a reason/reference note for the concession request so the Principal can review it.", 400)
+                return
 
             if not code or not sname or not pname or not class_id or not phone:
                 self._send_error("Unique Code, Student Name, Parent Name, Class, and Phone Number are required.", 400)
@@ -646,25 +683,39 @@ class AppHandler(BaseHTTPRequestHandler):
 
             year = db.get_setting(conn, "academic_year", "2026-27")
             ts = db.now_iso()
+            conc_status = "Pending" if (req_tuition_conc or req_transport_conc) else "None"
             with db._db_lock:
                 cur = conn.execute(
                     """
                     INSERT INTO students
                     (unique_code, student_name, parent_name, class_id, phone, bus_route_id, status,
-                     academic_year, tuition_fee_annual, transport_fee_annual, created_at, updated_at)
-                    VALUES (?,?,?,?,?,?,'Active',?,?,?,?,?)
+                     academic_year, tuition_fee_annual, transport_fee_annual,
+                     aadhar_number, admission_number, concession_reason, concession_status,
+                     created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,'Active',?,?,?,?,?,?,?,?,?)
                     """,
-                    (code, sname, pname, cls["id"], phone, rid_val, year, float(cls["tuition_fee"]), route_fee, ts, ts),
+                    (code, sname, pname, cls["id"], phone, rid_val, year, float(cls["tuition_fee"]), route_fee,
+                     aadhar, admission_no, conc_reason, conc_status, ts, ts),
                 )
                 sid = cur.lastrowid
+                if req_tuition_conc or req_transport_conc:
+                    conn.execute(
+                        """
+                        INSERT INTO concession_requests
+                        (student_id, request_tuition, request_transport, reason, status, requested_by, requested_at)
+                        VALUES (?,?,?,?,'Pending',?,?)
+                        """,
+                        (sid, req_tuition_conc, req_transport_conc, conc_reason, user["display_name"], ts),
+                    )
                 db.log_audit(
                     conn, "ADD_STUDENT", "student", sid, code, None,
-                    {"unique_code": code, "student_name": sname, "class": cls["name"], "route": route_name},
-                    "", user
+                    {"unique_code": code, "student_name": sname, "class": cls["name"], "route": route_name,
+                     "admission_number": admission_no, "concession_requested": conc_status},
+                    conc_reason, user
                 )
                 conn.commit()
             _trigger_backup()
-            self._send_json({"ok": True, "id": sid, "unique_code": code}, 201)
+            self._send_json({"ok": True, "id": sid, "unique_code": code, "concession_status": conc_status}, 201)
             return
 
         m = re.match(r"^/api/students/(\d+)$", path)
@@ -675,7 +726,9 @@ class AppHandler(BaseHTTPRequestHandler):
             sid = int(m.group(1))
             row = conn.execute(
                 """
-                SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+                       c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
+                       b.route_name AS bus_route_name
                 FROM students s
                 JOIN classes c ON c.id = s.class_id
                 LEFT JOIN bus_routes b ON b.id = s.bus_route_id
@@ -709,6 +762,8 @@ class AppHandler(BaseHTTPRequestHandler):
             class_id = int(body.get("class_id") or existing["class_id"])
             phone = (body.get("phone") or existing["phone"]).strip()
             route_id = body.get("bus_route_id", existing["bus_route_id"])
+            aadhar = (body.get("aadhar_number") if body.get("aadhar_number") is not None else existing["aadhar_number"]).strip()
+            admission_no = (body.get("admission_number") if body.get("admission_number") is not None else existing["admission_number"]).strip()
 
             if not code or not sname or not pname or not phone:
                 self._send_error("All required student fields must be filled.", 400)
@@ -739,10 +794,12 @@ class AppHandler(BaseHTTPRequestHandler):
                     """
                     UPDATE students
                     SET unique_code=?, student_name=?, parent_name=?, class_id=?, phone=?,
-                        bus_route_id=?, tuition_fee_annual=?, transport_fee_annual=?, updated_at=?
+                        bus_route_id=?, tuition_fee_annual=?, transport_fee_annual=?,
+                        aadhar_number=?, admission_number=?, updated_at=?
                     WHERE id=?
                     """,
-                    (code, sname, pname, class_id, phone, rid_val, float(cls["tuition_fee"]), route_fee, db.now_iso(), sid),
+                    (code, sname, pname, class_id, phone, rid_val, float(cls["tuition_fee"]), route_fee,
+                     aadhar, admission_no, db.now_iso(), sid),
                 )
                 db.log_audit(
                     conn, "UPDATE_STUDENT", "student", sid, code,
@@ -1111,7 +1168,9 @@ class AppHandler(BaseHTTPRequestHandler):
             pay_d = dict(pay)
             stu = conn.execute(
                 """
-                SELECT s.*, c.name AS class_name, c.sort_order AS class_order, b.route_name AS bus_route_name
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+                       c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
+                       b.route_name AS bus_route_name
                 FROM students s
                 JOIN classes c ON c.id = s.class_id
                 LEFT JOIN bus_routes b ON b.id = s.bus_route_id
@@ -1225,7 +1284,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 acc_summary[un]["today_count"] += 1
 
             # Class-wise summary
-            class_rows = conn.execute("SELECT id, name, sort_order, tuition_fee FROM classes ORDER BY sort_order").fetchall()
+            class_rows = conn.execute("SELECT id, name, sort_order, tuition_fee, term1_fee, term2_fee, term3_fee FROM classes ORDER BY sort_order").fetchall()
             class_summary = []
             for cr in class_rows:
                 stus = [s for s in active_students if s["class_id"] == cr["id"]]
@@ -1233,6 +1292,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     "class_id": cr["id"],
                     "class_name": cr["name"],
                     "tuition_fee": float(cr["tuition_fee"]),
+                    "term1_fee": float(cr["term1_fee"]),
+                    "term2_fee": float(cr["term2_fee"]),
+                    "term3_fee": float(cr["term3_fee"]),
                     "students": len(stus),
                     "total_due": sum(s["gross_total_fee"] for s in stus),
                     "discount": sum(s["discount_given"] for s in stus),
@@ -1240,12 +1302,46 @@ class AppHandler(BaseHTTPRequestHandler):
                     "pending": sum(s["remaining_balance"] for s in stus),
                 })
 
+            # 3-Term financial breakdown (Term 1, Term 2, Term 3)
+            term_summary = []
+            for tnum in (1, 2, 3):
+                exp = sum(float(s[f"term{tnum}_due"]) for s in active_students)
+                col = sum(float(s[f"term{tnum}_paid"]) for s in active_students)
+                disc = sum(float(s[f"term{tnum}_discount"]) for s in active_students)
+                rem = sum(float(s[f"term{tnum}_remaining"]) for s in active_students)
+                pct = round(min(100.0, ((col + disc) / exp) * 100.0), 1) if exp > 0.009 else 100.0
+                col_pct = round(min(100.0, (col / exp) * 100.0), 1) if exp > 0.009 else 100.0
+                term_summary.append({
+                    "term": tnum,
+                    "label": f"Term {tnum}",
+                    "expected": round(exp, 2),
+                    "collected": round(col, 2),
+                    "discount": round(disc, 2),
+                    "remaining": round(rem, 2),
+                    "settled_pct": pct,
+                    "collected_pct": col_pct,
+                })
+
+            # Percentage bracket counts
+            brackets = {
+                "below_25": sum(1 for s in active_students if s["paid_bracket"] == "below_25"),
+                "25_50": sum(1 for s in active_students if s["paid_bracket"] == "25_50"),
+                "50_75": sum(1 for s in active_students if s["paid_bracket"] == "50_75"),
+                "75_100": sum(1 for s in active_students if s["paid_bracket"] == "75_100"),
+                "full_paid": paid_count,
+            }
+
+            pending_concessions = conn.execute("SELECT COUNT(*) FROM concession_requests WHERE status='Pending'").fetchone()[0]
+            pending_hall_tickets = conn.execute("SELECT COUNT(*) FROM hall_ticket_requests WHERE status='Pending'").fetchone()[0]
+            active_term = int(settings.get("active_term", "1") or 1)
+
             removed_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Removed'").fetchone()[0]
             graduated_count = conn.execute("SELECT COUNT(*) FROM students WHERE status='Graduated'").fetchone()[0]
             promotions = [dict(r) for r in conn.execute("SELECT * FROM promotions ORDER BY id DESC LIMIT 10").fetchall()]
 
             self._send_json({
                 "academic_year": year,
+                "active_term": active_term,
                 "next_suggested_year": _next_academic_year(year),
                 "total_active_students": len(active_students),
                 "removed_count": removed_count,
@@ -1261,6 +1357,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 "paid_count": paid_count,
                 "partial_count": partial_count,
                 "pending_count": pending_count,
+                "brackets": brackets,
+                "term_summary": term_summary,
+                "pending_concessions": pending_concessions,
+                "pending_hall_tickets": pending_hall_tickets,
                 "today_date": today,
                 "today_total": sum(float(p["amount_paid"]) for p in today_rows),
                 "today_count": len(today_rows),
@@ -1268,6 +1368,542 @@ class AppHandler(BaseHTTPRequestHandler):
                 "class_summary": class_summary,
                 "promotions": promotions,
                 "last_backup_at": settings.get("last_backup_at", ""),
+            })
+            return
+
+        if method == "PUT" and path == "/api/admin/active-term":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            term = int(body.get("active_term", 1))
+            if term not in (1, 2, 3):
+                self._send_error("Active term must be 1, 2, or 3.", 400)
+                return
+            with db._db_lock:
+                db.set_setting(conn, "active_term", str(term))
+                db.log_audit(conn, "SET_ACTIVE_TERM", "settings", None, f"Term {term}", None, {"active_term": term}, "", user)
+                conn.commit()
+            self._send_json({"ok": True, "active_term": term})
+            return
+
+        # ---------- Concession Requests (Editor -> Admin Approval) ----------
+        if method == "GET" and path == "/api/concessions":
+            user = self._require_auth(conn, ["admin", "editor"])
+            if not user:
+                return
+            rows = conn.execute(
+                """
+                SELECT cr.*, s.unique_code, s.student_name, s.parent_name, s.phone,
+                       s.admission_number, s.aadhar_number, s.tuition_fee_annual, s.transport_fee_annual,
+                       c.name AS class_name, b.route_name AS bus_route_name
+                FROM concession_requests cr
+                JOIN students s ON s.id = cr.student_id
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                ORDER BY CASE WHEN cr.status='Pending' THEN 0 ELSE 1 END, cr.id DESC
+                """
+            ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        m = re.match(r"^/api/students/(\d+)/concession-request$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            sid = int(m.group(1))
+            body = self._read_json()
+            req_t = 1 if body.get("request_tuition") else 0
+            req_tr = 1 if body.get("request_transport") else 0
+            reason = (body.get("reason") or "").strip()
+            if not req_t and not req_tr:
+                self._send_error("Please tick Free Tuition and/or Free Transport concession box.", 400)
+                return
+            if not reason:
+                self._send_error("Please write a reason/reference note for the Principal.", 400)
+                return
+            stu = conn.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
+            if not stu:
+                self._send_error("Student not found.", 404)
+                return
+            ts = db.now_iso()
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE concession_requests SET status='Rejected', admin_note='Replaced by newer request', decided_by=?, decided_at=? WHERE student_id=? AND status='Pending'",
+                    (user["display_name"], ts, sid),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO concession_requests
+                    (student_id, request_tuition, request_transport, reason, status, requested_by, requested_at)
+                    VALUES (?,?,?,?,'Pending',?,?)
+                    """,
+                    (sid, req_t, req_tr, reason, user["display_name"], ts),
+                )
+                conn.execute(
+                    "UPDATE students SET concession_status='Pending', concession_reason=?, updated_at=? WHERE id=?",
+                    (reason, ts, sid),
+                )
+                db.log_audit(conn, "REQUEST_CONCESSION", "concession", cur.lastrowid, stu["unique_code"], None,
+                             {"tuition": req_t, "transport": req_tr}, reason, user)
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "id": cur.lastrowid}, 201)
+            return
+
+        m = re.match(r"^/api/concessions/(\d+)/decide$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            req_id = int(m.group(1))
+            body = self._read_json()
+            action = (body.get("action") or "").strip().lower()
+            admin_note = (body.get("admin_note") or "").strip()
+            if action not in ("approve", "reject"):
+                self._send_error("Action must be 'approve' or 'reject'.", 400)
+                return
+            cr = conn.execute("SELECT * FROM concession_requests WHERE id=?", (req_id,)).fetchone()
+            if not cr:
+                self._send_error("Concession request not found.", 404)
+                return
+            if cr["status"] != "Pending":
+                self._send_error(f"This request was already {cr['status']}.", 400)
+                return
+            stu = conn.execute("SELECT * FROM students WHERE id=?", (cr["student_id"],)).fetchone()
+            ts = db.now_iso()
+            new_status = "Approved" if action == "approve" else "Rejected"
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE concession_requests SET status=?, decided_by=?, decided_at=?, admin_note=? WHERE id=?",
+                    (new_status, user["display_name"], ts, admin_note, req_id),
+                )
+                if action == "approve":
+                    conn.execute(
+                        """
+                        UPDATE students
+                        SET concession_tuition = CASE WHEN ?=1 THEN 1 ELSE concession_tuition END,
+                            concession_transport = CASE WHEN ?=1 THEN 1 ELSE concession_transport END,
+                            concession_status='Approved', concession_reason=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (cr["request_tuition"], cr["request_transport"], cr["reason"], ts, cr["student_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE students SET concession_status='Rejected', updated_at=? WHERE id=?",
+                        (ts, cr["student_id"]),
+                    )
+                db.log_audit(
+                    conn, f"{action.upper()}_CONCESSION", "concession", req_id,
+                    stu["unique_code"] if stu else str(cr["student_id"]),
+                    {"status": "Pending"},
+                    {"status": new_status, "tuition_free": cr["request_tuition"], "transport_free": cr["request_transport"]},
+                    admin_note or cr["reason"], user
+                )
+                conn.commit()
+            _trigger_backup()
+            self._send_json({"ok": True, "status": new_status})
+            return
+
+        # ---------- Class-Wise Subjects ----------
+        if method == "GET" and path == "/api/subjects":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            cid = query.get("class_id")
+            if cid and cid.isdigit():
+                rows = conn.execute(
+                    "SELECT sub.*, c.name AS class_name FROM subjects sub JOIN classes c ON c.id=sub.class_id WHERE sub.class_id=? ORDER BY sub.sort_order, sub.id",
+                    (int(cid),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT sub.*, c.name AS class_name FROM subjects sub JOIN classes c ON c.id=sub.class_id ORDER BY c.sort_order, sub.sort_order, sub.id"
+                ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        if method == "POST" and path == "/api/subjects":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            cid = body.get("class_id")
+            name = (body.get("subject_name") or "").strip()
+            if not cid or not name:
+                self._send_error("Class and Subject Name are required.", 400)
+                return
+            max_ord = conn.execute("SELECT COALESCE(MAX(sort_order),0) FROM subjects WHERE class_id=?", (int(cid),)).fetchone()[0]
+            with db._db_lock:
+                cur = conn.execute(
+                    "INSERT INTO subjects (class_id, subject_name, sort_order) VALUES (?,?,?)",
+                    (int(cid), name, int(max_ord) + 1),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "id": cur.lastrowid}, 201)
+            return
+
+        m = re.match(r"^/api/subjects/(\d+)$", path)
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            sub_id = int(m.group(1))
+            with db._db_lock:
+                conn.execute("DELETE FROM subjects WHERE id=?", (sub_id,))
+                conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        # ---------- Exams & Exam Timetables ----------
+        if method == "GET" and path == "/api/exams":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            rows = conn.execute("SELECT * FROM exams ORDER BY id DESC").fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        if method == "POST" and path == "/api/exams":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            name = (body.get("name") or "").strip()
+            term = int(body.get("term") or db.get_setting(conn, "active_term", "1"))
+            start_date = (body.get("start_date") or "").strip()
+            if not name:
+                self._send_error("Exam Name is required (e.g. Formative Assessment 1).", 400)
+                return
+            if term not in (1, 2, 3):
+                self._send_error("Exam Term must be 1, 2, or 3.", 400)
+                return
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            with db._db_lock:
+                cur = conn.execute(
+                    "INSERT INTO exams (name, term, academic_year, start_date, created_by, created_at) VALUES (?,?,?,?,?,?)",
+                    (name, term, year, start_date, user["display_name"], db.now_iso()),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "id": cur.lastrowid}, 201)
+            return
+
+        m = re.match(r"^/api/exams/(\d+)$", path)
+        if m and method == "DELETE":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = int(m.group(1))
+            with db._db_lock:
+                conn.execute("DELETE FROM exams WHERE id=?", (eid,))
+                conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        m = re.match(r"^/api/exams/(\d+)/schedule$", path)
+        if m and method == "GET":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = int(m.group(1))
+            cid = int(query.get("class_id") or 0)
+            if not cid:
+                self._send_error("class_id is required.", 400)
+                return
+            subjects = conn.execute(
+                "SELECT * FROM subjects WHERE class_id=? ORDER BY sort_order, id", (cid,)
+            ).fetchall()
+            sched_map = {
+                r["subject_id"]: dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM exam_schedules WHERE exam_id=? AND class_id=?", (eid, cid)
+                ).fetchall()
+            }
+            out = []
+            for sub in subjects:
+                sc = sched_map.get(sub["id"])
+                out.append({
+                    "subject_id": sub["id"],
+                    "subject_name": sub["subject_name"],
+                    "exam_date": sc["exam_date"] if sc else "",
+                    "exam_time": sc["exam_time"] if sc else "09:30 AM - 12:30 PM",
+                })
+            self._send_json(out)
+            return
+
+        if m and method == "PUT":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = int(m.group(1))
+            body = self._read_json()
+            cid = int(body.get("class_id") or 0)
+            items = body.get("items") or []
+            if not cid:
+                self._send_error("class_id is required.", 400)
+                return
+            with db._db_lock:
+                conn.execute("DELETE FROM exam_schedules WHERE exam_id=? AND class_id=?", (eid, cid))
+                for it in items:
+                    conn.execute(
+                        "INSERT INTO exam_schedules (exam_id, class_id, subject_id, exam_date, exam_time) VALUES (?,?,?,?,?)",
+                        (eid, cid, int(it["subject_id"]), (it.get("exam_date") or "").strip(), (it.get("exam_time") or "09:30 AM - 12:30 PM").strip()),
+                    )
+                conn.commit()
+            self._send_json({"ok": True})
+            return
+
+        # ---------- Hall Tickets (75% Term Fee Gate + Exception Requests) ----------
+        if method == "GET" and path == "/api/hall-tickets":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = query.get("exam_id")
+            if not eid or not eid.isdigit():
+                self._send_error("Please select an exam.", 400)
+                return
+            exam = conn.execute("SELECT * FROM exams WHERE id=?", (int(eid),)).fetchone()
+            if not exam:
+                self._send_error("Exam not found.", 404)
+                return
+            term = int(exam["term"])
+            cid = query.get("class_id")
+            students = db.fetch_students_with_ledger(conn, "Active")
+            if cid and cid.isdigit():
+                students = [s for s in students if s["class_id"] == int(cid)]
+
+            req_rows = conn.execute(
+                "SELECT * FROM hall_ticket_requests WHERE exam_id=? ORDER BY id DESC", (exam["id"],)
+            ).fetchall()
+            latest_req = {}
+            for r in req_rows:
+                if r["student_id"] not in latest_req:
+                    latest_req[r["student_id"]] = dict(r)
+
+            items = []
+            for s in students:
+                term_due = float(s[f"term{term}_due"])
+                term_paid = float(s[f"term{term}_paid"])
+                term_disc = float(s[f"term{term}_discount"])
+                term_rem = float(s[f"term{term}_remaining"])
+                term_pct = float(s[f"term{term}_pct"])
+                req = latest_req.get(s["id"])
+
+                if s.get("concession_tuition") == 1 or term_due <= 0.009:
+                    eligibility = "Eligible (Free Concession)"
+                    can_print = True
+                elif term_pct >= 75.0:
+                    eligibility = "Eligible"
+                    can_print = True
+                elif req and req["status"] == "Approved":
+                    eligibility = "Approved Exception"
+                    can_print = True
+                elif req and req["status"] == "Pending":
+                    eligibility = "Request Pending"
+                    can_print = False
+                elif req and req["status"] == "Rejected":
+                    eligibility = "Rejected"
+                    can_print = False
+                else:
+                    eligibility = "Blocked (<75%)"
+                    can_print = False
+
+                items.append({
+                    "student_id": s["id"],
+                    "unique_code": s["unique_code"],
+                    "admission_number": s.get("admission_number", ""),
+                    "student_name": s["student_name"],
+                    "parent_name": s["parent_name"],
+                    "phone": s["phone"],
+                    "class_id": s["class_id"],
+                    "class_name": s["class_name"],
+                    "term": term,
+                    "term_due": term_due,
+                    "term_paid": term_paid,
+                    "term_discount": term_disc,
+                    "term_remaining": term_rem,
+                    "term_pct": term_pct,
+                    "concession_tuition": s.get("concession_tuition", 0),
+                    "eligibility": eligibility,
+                    "can_print": can_print,
+                    "request": req,
+                })
+
+            self._send_json({
+                "exam": dict(exam),
+                "active_term": int(db.get_setting(conn, "active_term", "1") or 1),
+                "students": items,
+            })
+            return
+
+        if method == "POST" and path == "/api/hall-tickets/request":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            sid = int(body.get("student_id") or 0)
+            eid = int(body.get("exam_id") or 0)
+            reason = (body.get("reason") or "").strip()
+            if not sid or not eid:
+                self._send_error("Student and Exam are required.", 400)
+                return
+            if not reason:
+                self._send_error("Please enter the parent's request / payment promise reason for the Principal.", 400)
+                return
+            exam = conn.execute("SELECT * FROM exams WHERE id=?", (eid,)).fetchone()
+            if not exam:
+                self._send_error("Exam not found.", 404)
+                return
+            term = int(exam["term"])
+            stu = conn.execute(
+                """
+                SELECT s.*, c.name AS class_name, c.sort_order AS class_order,
+                       c.term1_fee AS class_term1_fee, c.term2_fee AS class_term2_fee, c.term3_fee AS class_term3_fee,
+                       b.route_name AS bus_route_name
+                FROM students s
+                JOIN classes c ON c.id = s.class_id
+                LEFT JOIN bus_routes b ON b.id = s.bus_route_id
+                WHERE s.id=?
+                """,
+                (sid,),
+            ).fetchone()
+            if not stu:
+                self._send_error("Student not found.", 404)
+                return
+            year = db.get_setting(conn, "academic_year", "2026-27")
+            ledger = db.compute_student_ledger_row(conn, stu, year)
+            ts = db.now_iso()
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE hall_ticket_requests SET status='Rejected', admin_note='Replaced by newer request', decided_by=?, decided_at=? WHERE student_id=? AND exam_id=? AND status='Pending'",
+                    (user["display_name"], ts, sid, eid),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO hall_ticket_requests
+                    (student_id, exam_id, term, term_paid_pct, term_pending_amount, reason, status, requested_by, requested_at)
+                    VALUES (?,?,?,?,?,?,'Pending',?,?)
+                    """,
+                    (sid, eid, term, float(ledger[f"term{term}_pct"]), float(ledger[f"term{term}_remaining"]), reason, user["display_name"], ts),
+                )
+                db.log_audit(conn, "REQUEST_HALL_TICKET", "hall_ticket", cur.lastrowid, f"{stu['unique_code']} / {exam['name']}",
+                             None, {"term": term, "term_pct": ledger[f"term{term}_pct"]}, reason, user)
+                conn.commit()
+            self._send_json({"ok": True, "id": cur.lastrowid}, 201)
+            return
+
+        if method == "GET" and path == "/api/hall-tickets/requests":
+            user = self._require_auth(conn, ["admin", "editor"])
+            if not user:
+                return
+            rows = conn.execute(
+                """
+                SELECT hr.*, s.unique_code, s.student_name, s.parent_name, s.phone,
+                       c.name AS class_name, e.name AS exam_name
+                FROM hall_ticket_requests hr
+                JOIN students s ON s.id = hr.student_id
+                JOIN classes c ON c.id = s.class_id
+                JOIN exams e ON e.id = hr.exam_id
+                ORDER BY CASE WHEN hr.status='Pending' THEN 0 ELSE 1 END, hr.id DESC
+                """
+            ).fetchall()
+            self._send_json([dict(r) for r in rows])
+            return
+
+        m = re.match(r"^/api/hall-tickets/requests/(\d+)/decide$", path)
+        if m and method == "POST":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            rid = int(m.group(1))
+            body = self._read_json()
+            action = (body.get("action") or "").strip().lower()
+            admin_note = (body.get("admin_note") or "").strip()
+            if action not in ("approve", "reject"):
+                self._send_error("Action must be 'approve' or 'reject'.", 400)
+                return
+            hr = conn.execute("SELECT * FROM hall_ticket_requests WHERE id=?", (rid,)).fetchone()
+            if not hr:
+                self._send_error("Hall ticket request not found.", 404)
+                return
+            new_status = "Approved" if action == "approve" else "Rejected"
+            with db._db_lock:
+                conn.execute(
+                    "UPDATE hall_ticket_requests SET status=?, decided_by=?, decided_at=?, admin_note=? WHERE id=?",
+                    (new_status, user["display_name"], db.now_iso(), admin_note, rid),
+                )
+                db.log_audit(conn, f"{action.upper()}_HALL_TICKET", "hall_ticket", rid, str(rid),
+                             {"status": hr["status"]}, {"status": new_status}, admin_note or hr["reason"], user)
+                conn.commit()
+            self._send_json({"ok": True, "status": new_status})
+            return
+
+        if method == "GET" and path == "/api/hall-tickets/print-data":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = int(query.get("exam_id") or 0)
+            cid = query.get("class_id")
+            sid = query.get("student_id")
+            exam = conn.execute("SELECT * FROM exams WHERE id=?", (eid,)).fetchone()
+            if not exam:
+                self._send_error("Exam not found.", 404)
+                return
+            term = int(exam["term"])
+            students = db.fetch_students_with_ledger(conn, "Active")
+            if sid and sid.isdigit():
+                students = [s for s in students if s["id"] == int(sid)]
+            elif cid and cid.isdigit():
+                students = [s for s in students if s["class_id"] == int(cid)]
+
+            approved_ids = {
+                r["student_id"] for r in conn.execute(
+                    "SELECT student_id FROM hall_ticket_requests WHERE exam_id=? AND status='Approved'", (eid,)
+                ).fetchall()
+            }
+
+            tickets = []
+            for s in students:
+                term_due = float(s[f"term{term}_due"])
+                term_pct = float(s[f"term{term}_pct"])
+                eligible = (s.get("concession_tuition") == 1) or (term_due <= 0.009) or (term_pct >= 75.0) or (s["id"] in approved_ids)
+                if not eligible:
+                    continue
+                subjects = conn.execute(
+                    "SELECT * FROM subjects WHERE class_id=? ORDER BY sort_order, id", (s["class_id"],)
+                ).fetchall()
+                sched_map = {
+                    r["subject_id"]: dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM exam_schedules WHERE exam_id=? AND class_id=?", (eid, s["class_id"])
+                    ).fetchall()
+                }
+                sub_rows = []
+                for sub in subjects:
+                    sc = sched_map.get(sub["id"])
+                    sub_rows.append({
+                        "subject_name": sub["subject_name"],
+                        "exam_date": sc["exam_date"] if sc else "",
+                        "exam_time": sc["exam_time"] if sc else "09:30 AM - 12:30 PM",
+                    })
+                tickets.append({
+                    "unique_code": s["unique_code"],
+                    "admission_number": s.get("admission_number", ""),
+                    "student_name": s["student_name"],
+                    "parent_name": s["parent_name"],
+                    "class_name": s["class_name"],
+                    "phone": s["phone"],
+                    "term_pct": term_pct,
+                    "approved_exception": s["id"] in approved_ids and term_pct < 75.0,
+                    "subjects": sub_rows,
+                })
+
+            self._send_json({
+                "exam": dict(exam),
+                "settings": db.get_all_settings(conn),
+                "tickets": tickets,
             })
             return
 

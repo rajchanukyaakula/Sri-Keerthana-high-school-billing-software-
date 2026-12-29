@@ -145,13 +145,43 @@ window.AccountantModule = (function () {
             <div class="student-banner-item"><div class="lbl">Parent Name</div><div class="val">${esc(s.parent_name)}</div></div>
             <div class="student-banner-item"><div class="lbl">Mobile Number</div><div class="val">${esc(s.phone)}</div></div>
             <div class="student-banner-item"><div class="lbl">Bus Route</div><div class="val">${esc(s.bus_route_name)}</div></div>
+            <div class="student-banner-item"><div class="lbl">Adm. No. / Aadhar</div><div class="val" style="font-size:13px;">${esc(s.admission_number || "—")}<div class="form-hint">${esc(s.aadhar_number || "—")}</div></div></div>
+            <div class="student-banner-item">
+              <div class="lbl">Fee Paid Percentage</div>
+              <div class="val" style="color:${s.paid_pct >= 75 ? "var(--green-text)" : s.paid_pct >= 50 ? "var(--primary)" : s.paid_pct >= 25 ? "var(--amber-text)" : "var(--red-text)"};">${s.paid_pct}% Paid</div>
+              <div class="form-hint">Tuition: ${s.tuition_pct}% ${s.concession_tuition ? "• Free Tuition" : ""} ${s.concession_transport ? "• Free Bus" : ""}</div>
+            </div>
+          </div>
+
+          <div class="term-grid">
+            ${[1, 2, 3].map((t) => {
+              const due = Number(s[`term${t}_due`] || 0);
+              const paid = Number(s[`term${t}_paid`] || 0);
+              const disc = Number(s[`term${t}_discount`] || 0);
+              const rem = Number(s[`term${t}_remaining`] || 0);
+              const tp = Number(s[`term${t}_pct`] || 0);
+              const cls = tp >= 75 ? "green" : tp >= 50 ? "blue" : tp >= 25 ? "amber" : "red";
+              return `
+                <div class="term-card t${t}">
+                  <div class="term-card-head">
+                    <h4>Term ${t} Tuition</h4>
+                    <span class="pct-pill-mini ${cls}">${tp}% Paid</span>
+                  </div>
+                  <div class="term-row"><span class="k">Term ${t} Fee</span><span class="v">${esc(fmtINR(due))}</span></div>
+                  <div class="term-row"><span class="k">Paid (Waterfall)</span><span class="v text-green">${esc(fmtINR(paid))}</span></div>
+                  ${disc > 0 ? `<div class="term-row"><span class="k">Discount</span><span class="v text-amber">${esc(fmtINR(disc))}</span></div>` : ""}
+                  <div class="term-row"><span class="k">Remaining</span><span class="v ${rem > 0 ? "text-red" : "text-green"}">${esc(fmtINR(rem))}</span></div>
+                  <div class="progress-track mt-2"><div class="progress-fill" style="width:${tp}%"></div></div>
+                </div>
+              `;
+            }).join("")}
           </div>
 
           <div class="fee-summary-strip">
-            <div class="fee-box"><div class="lbl">Total Tuition Fee</div><div class="val">${esc(fmtINR(s.tuition_fee_annual))}</div><div class="form-hint">Paid: ${esc(fmtINR(s.tuition_paid))}</div></div>
+            <div class="fee-box"><div class="lbl">Total Tuition Fee</div><div class="val">${esc(fmtINR(s.tuition_fee_annual))}</div><div class="form-hint">Paid: ${esc(fmtINR(s.tuition_paid))} (${s.tuition_pct}%)</div></div>
             <div class="fee-box"><div class="lbl">Total Transport Fee</div><div class="val">${esc(fmtINR(s.transport_fee_annual))}</div><div class="form-hint">Paid: ${esc(fmtINR(s.transport_paid))}</div></div>
             <div class="fee-box disc"><div class="lbl">Discounts Given</div><div class="val">${esc(fmtINR(s.discount_given))}</div></div>
-            <div class="fee-box paid"><div class="lbl">Total Paid So Far</div><div class="val">${esc(fmtINR(s.total_paid))}</div></div>
+            <div class="fee-box paid"><div class="lbl">Total Paid So Far</div><div class="val">${esc(fmtINR(s.total_paid))}</div><div class="form-hint">${s.paid_pct}% of Total</div></div>
             <div class="fee-box rem"><div class="lbl">Remaining Balance</div><div class="val">${esc(fmtINR(s.remaining_balance))}</div></div>
           </div>
 
