@@ -336,11 +336,19 @@ def _draw_single_receipt(
         c.restoreState()
 
 
+def get_receipts_dir(settings: dict | None = None) -> str:
+    custom = ((settings or {}).get("receipts_save_dir") or "").strip()
+    if custom:
+        return os.path.expanduser(custom)
+    return RECEIPTS_DIR
+
+
 def generate_dual_receipt_pdf(payment: dict, ledger: dict, settings: dict) -> str:
-    """Generates a dual A4 PDF (Parent Copy + Duplicate Office Copy) and saves to backups/receipts/."""
-    os.makedirs(RECEIPTS_DIR, exist_ok=True)
+    """Generates a dual A4 PDF (Parent Copy + Duplicate Office Copy) directly in configured receipts folder."""
+    target_dir = get_receipts_dir(settings)
+    os.makedirs(target_dir, exist_ok=True)
     safe_no = "".join(ch for ch in payment["receipt_no"] if ch.isalnum() or ch in ("-", "_"))
-    out_path = os.path.join(RECEIPTS_DIR, f"{safe_no}.pdf")
+    out_path = os.path.join(target_dir, f"{safe_no}.pdf")
     tmp_path = out_path + ".tmp"
 
     page_w, page_h = A4

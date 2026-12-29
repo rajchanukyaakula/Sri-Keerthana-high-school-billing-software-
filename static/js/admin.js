@@ -1038,10 +1038,50 @@ window.AdminModule = (function () {
   // SETTINGS & AUDIT
   // -----------------------------------------------------------------------
   async function renderSettingsAudit(container) {
-    const [users, logs] = await Promise.all([API.get("/api/admin/users"), API.get("/api/admin/audit-logs")]);
+    const [users, logs, storage] = await Promise.all([
+      API.get("/api/admin/users"),
+      API.get("/api/admin/audit-logs"),
+      API.get("/api/storage/info"),
+    ]);
     const s = App.getSettings();
     container.innerHTML = `
-      <div class="dash-header"><div class="dash-header-left"><img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" /><div><h2>School Settings, Staff Logins &amp; Audit Log</h2></div></div></div>
+      <div class="dash-header"><div class="dash-header-left"><img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" /><div><h2>School Settings, PDF Folders, Staff Logins &amp; Audit Log</h2></div></div></div>
+
+      <div class="card">
+        <div class="card-header"><h3>${icons.download} Local Computer PDF Storage Folders (Hard Disk)</h3></div>
+        <div class="card-body">
+          <div class="alert alert-info">
+            Configure where the software saves PDFs directly on this computer's hard disk so your app folder stays light:<br/>
+            &bull; <strong>Fee Receipts</strong> save by Receipt Number (e.g. <code>RCT-0001.pdf</code>).<br/>
+            &bull; <strong>Hall Tickets</strong> save separately by Class &amp; Exam Name (e.g. <code>10th Class - Summative Assessment 1 (SA-1).pdf</code>).
+          </div>
+          <form id="form-storage-folders">
+            <div class="form-grid">
+              <div class="form-group">
+                <label>Fee Receipts Folder Path</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="dir-receipts" class="form-control" style="flex:1;" value="${esc(s.receipts_save_dir || "")}" placeholder="e.g. D:\\SriKeerthana\\FeeReceipts  or  ~/Documents/SriKeerthana/FeeReceipts" />
+                  <button type="button" class="btn btn-outline btn-test-dir" data-target="dir-receipts">Test</button>
+                </div>
+                <div class="form-hint">Currently saving to: <code>${esc(storage.receipts_dir)}</code> (${storage.receipts_pdf_count} PDFs)</div>
+              </div>
+              <div class="form-group">
+                <label>Hall Tickets Folder Path</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="dir-halltickets" class="form-control" style="flex:1;" value="${esc(s.halltickets_save_dir || "")}" placeholder="e.g. D:\\SriKeerthana\\HallTickets  or  ~/Documents/SriKeerthana/HallTickets" />
+                  <button type="button" class="btn btn-outline btn-test-dir" data-target="dir-halltickets">Test</button>
+                </div>
+                <div class="form-hint">Currently saving to: <code>${esc(storage.halltickets_dir)}</code> (${storage.halltickets_pdf_count} PDFs)</div>
+              </div>
+            </div>
+            <div class="mt-3 flex-gap">
+              <button type="submit" class="btn btn-primary">Save Local Folder Paths</button>
+              <span class="form-hint">Leave blank to use default folders inside the software directory. Folders are created automatically if missing.</span>
+            </div>
+          </form>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card"><div class="card-header"><h3>School Details</h3></div><div class="card-body">
           <form id="form-school-settings">
@@ -1063,6 +1103,32 @@ window.AdminModule = (function () {
         <tbody>${logs.map((l) => `<tr><td class="no-wrap">${esc(fmtDateTime(l.performed_at))}</td><td><strong>${esc(l.action)}</strong></td><td>${esc(l.entity_ref || "-")}</td><td>${esc(l.performed_by)}</td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.old_value || "-")}</code></td><td style="font-size:11px;max-width:200px;word-break:break-word;"><code>${esc(l.new_value || "-")}</code></td><td>${esc(l.reason || "")}</td></tr>`).join("")}</tbody>
       </table></div></div>
     `;
+    container.querySelectorAll(".btn-test-dir").forEach((btn) => {
+      btn.onclick = async () => {
+        const val = container.querySelector(`#${btn.dataset.target}`).value.trim();
+        if (!val) { toast("Enter a folder path first to test.", "warning"); return; }
+        try {
+          const res = await API.post("/api/admin/settings/test-folder", { path: val });
+          toast(`Folder ready & writable: ${res.resolved_path}`, "success", 4500);
+        } catch (err) {
+          toast(err.message, "error", 5000);
+        }
+      };
+    });
+    container.querySelector("#form-storage-folders").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await API.put("/api/admin/settings", {
+          receipts_save_dir: container.querySelector("#dir-receipts").value.trim(),
+          halltickets_save_dir: container.querySelector("#dir-halltickets").value.trim(),
+        });
+        App.setSettings(res.settings);
+        toast("Local PDF storage folders saved!", "success");
+        renderSettingsAudit(container);
+      } catch (err) {
+        toast(err.message, "error", 5000);
+      }
+    };
     container.querySelector("#form-school-settings").onsubmit = async (e) => {
       e.preventDefault();
       const res = await API.put("/api/admin/settings", {

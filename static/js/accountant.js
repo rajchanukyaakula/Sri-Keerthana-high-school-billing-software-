@@ -366,7 +366,7 @@ window.AccountantModule = (function () {
         toast(`Payment saved! Receipt ${res.receipt_no} generated & Excel backup updated.`, "success", 4500);
         App.refreshBackupChip();
         // Open dual receipt preview modal immediately with Print & PDF save buttons!
-        showDualReceiptModal(res.payment, res.ledger, res.settings, res.pdf_url);
+        showDualReceiptModal(res.payment, res.ledger, res.settings, res.pdf_url, res.pdf_saved_path);
         refreshFn(s.unique_code);
       } catch (err) {
         toast(err.message, "error");
@@ -379,19 +379,20 @@ window.AccountantModule = (function () {
   async function openReceiptPreviewModal(receiptNo) {
     try {
       const data = await API.get(`/api/payments/receipt/${encodeURIComponent(receiptNo)}`);
-      showDualReceiptModal(data.payment, data.ledger, data.settings, data.pdf_url);
+      showDualReceiptModal(data.payment, data.ledger, data.settings, data.pdf_url, data.payment ? data.payment.pdf_path : "");
     } catch (err) {
       toast(err.message, "error");
     }
   }
 
-  function showDualReceiptModal(payment, ledger, settings, pdfUrl) {
+  function showDualReceiptModal(payment, ledger, settings, pdfUrl, savedPath = "") {
     showModal({
-      title: `Dual Fee Receipt — ${payment.receipt_no} (Saved Automatically)`,
+      title: `Dual Fee Receipt — ${payment.receipt_no} (Saved to Local Folder)`,
       wide: true,
       bodyHtml: `
         <div class="alert alert-success">
-          PDF Copy automatically saved on server: <strong>${esc(payment.receipt_no)}.pdf</strong> &bull; Excel backup updated!
+          PDF Copy automatically saved on this computer: <strong><code>${esc(savedPath || (payment.receipt_no + ".pdf"))}</code></strong><br/>
+          Excel crash-protection backup updated!
         </div>
         ${PrintTemplates.renderDualReceiptHtml(payment, ledger, settings)}
       `,

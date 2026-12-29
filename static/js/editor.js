@@ -695,7 +695,10 @@ window.EditorModule = (function () {
 
     const qs = new URLSearchParams({ exam_id: state.selectedExamId });
     if (state.htClassId) qs.set("class_id", state.htClassId);
-    const data = await API.get(`/api/hall-tickets?${qs.toString()}`);
+    const [data, storage] = await Promise.all([
+      API.get(`/api/hall-tickets?${qs.toString()}`),
+      API.get("/api/storage/info"),
+    ]);
 
     const eligibleCount = data.students.filter((s) => s.can_print).length;
     const blockedCount = data.students.length - eligibleCount;
@@ -706,12 +709,18 @@ window.EditorModule = (function () {
           <img src="/assets/school-logo.jpg" alt="Logo" class="dash-logo" />
           <div>
             <h2>Exam Hall Tickets Generator</h2>
-            <p>Admin Active Term: <strong>Term ${data.active_term}</strong> &bull; Students must pay <strong>75%+ of Term ${data.exam.term}</strong> tuition fee (or have Principal approval) to generate Hall Tickets.</p>
+            <p>Admin Active Term: <strong>Term ${data.active_term}</strong> &bull; Students must pay <strong>75%+ of Term ${data.exam.term}</strong> tuition fee (or have Principal approval). <strong>4 Hall Tickets per A4 page.</strong></p>
           </div>
         </div>
         <div class="dash-actions">
+          <button class="btn btn-success" id="btn-save-class-pdfs">${icons.download} Save Class PDFs to Folder (${eligibleCount})</button>
           <button class="btn btn-primary" id="btn-print-all-ht">${icons.printer} Print All Eligible (${eligibleCount})</button>
         </div>
+      </div>
+
+      <div class="alert alert-info">
+        <strong>Hall Tickets Save Folder:</strong> <code>${esc(storage.halltickets_dir)}</code> &bull;
+        Saves separate PDF files per class, e.g. <code>10th Class - ${esc(data.exam.name)}.pdf</code> (Admin can change this folder in <em>Settings &amp; Audit</em>).
       </div>
 
       <div class="card">
@@ -778,6 +787,35 @@ window.EditorModule = (function () {
 
     container.querySelector("#ht-exam-sel").onchange = (e) => { state.selectedExamId = e.target.value; renderHallTickets(container); };
     container.querySelector("#ht-class-sel").onchange = (e) => { state.htClassId = e.target.value; renderHallTickets(container); };
+
+    container.querySelector("#btn-save-class-pdfs").onclick = async () => {
+      const btn = container.querySelector("#btn-save-class-pdfs");
+      btn.disabled = true;
+      try {
+        const res = await API.post("/api/hall-tickets/save-pdf", {
+          exam_id: Number(state.selectedExamId),
+          class_id: state.htClassId ? Number(state.htClassId) : null,
+        });
+        toast(`Saved ${res.files.length} class PDF file(s) (${res.total_tickets} Hall Tickets)!`, "success", 5000);
+        showModal({
+          title: `Saved ${res.files.length} Hall Ticket PDF File(s)`,
+          bodyHtml: `
+            <div class="alert alert-success">Saved directly to your local folder:<br/><code>${esc(res.folder)}</code></div>
+            <table class="data-table">
+              <thead><tr><th>Class</th><th>File Name</th><th class="center">Tickets</th></tr></thead>
+              <tbody>
+                ${res.files.map((f) => `<tr><td><strong>${esc(f.class_name)}</strong></td><td><code>${esc(f.filename)}</code></td><td class="center">${f.count}</td></tr>`).join("")}
+              </tbody>
+            </table>
+          `,
+          footerHtml: `<button class="btn btn-primary" onclick="Utils.closeModal()">Done</button>`,
+        });
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    };
 
     container.querySelector("#btn-print-all-ht").onclick = async () => {
       const pqs = new URLSearchParams({ exam_id: state.selectedExamId });

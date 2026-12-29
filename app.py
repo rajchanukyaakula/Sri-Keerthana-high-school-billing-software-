@@ -28,6 +28,7 @@ STATIC_DIR = os.path.join(RESOURCE_DIR, "static")
 sys.path.insert(0, BASE_DIR)
 import db
 import excel_backup
+import pdf_hallticket
 import pdf_receipt
 
 SESSION_TTL_HOURS = 18
@@ -54,6 +55,60 @@ def _next_academic_year(current: str) -> str:
     if len(part2) == 2:
         return f"{y1+1}-{str(y1+2)[-2:]}"
     return f"{y1+1}-{int(part2)+1}"
+
+
+def _collect_eligible_hall_tickets(conn, exam: dict, cid=None, sid=None) -> list[dict]:
+    term = int(exam["term"])
+    eid = int(exam["id"])
+    students = db.fetch_students_with_ledger(conn, "Active")
+    if sid and str(sid).isdigit():
+        students = [s for s in students if s["id"] == int(sid)]
+    elif cid and str(cid).isdigit():
+        students = [s for s in students if s["class_id"] == int(cid)]
+
+    approved_ids = {
+        r["student_id"] for r in conn.execute(
+            "SELECT student_id FROM hall_ticket_requests WHERE exam_id=? AND status='Approved'", (eid,)
+        ).fetchall()
+    }
+    tickets = []
+    for s in students:
+        term_due = float(s[f"term{term}_due"])
+        term_pct = float(s[f"term{term}_pct"])
+        eligible = (s.get("concession_tuition") == 1) or (term_due <= 0.009) or (term_pct >= 75.0) or (s["id"] in approved_ids)
+        if not eligible:
+            continue
+        subjects = conn.execute(
+            "SELECT * FROM subjects WHERE class_id=? ORDER BY sort_order, id", (s["class_id"],)
+        ).fetchall()
+        sched_map = {
+            r["subject_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT * FROM exam_schedules WHERE exam_id=? AND class_id=?", (eid, s["class_id"])
+            ).fetchall()
+        }
+        sub_rows = [
+            {
+                "subject_name": sub["subject_name"],
+                "exam_date": sched_map[sub["id"]]["exam_date"] if sub["id"] in sched_map else "",
+                "exam_time": sched_map[sub["id"]]["exam_time"] if sub["id"] in sched_map else "09:30 AM - 12:30 PM",
+            }
+            for sub in subjects
+        ]
+        tickets.append({
+            "student_id": s["id"],
+            "unique_code": s["unique_code"],
+            "admission_number": s.get("admission_number", ""),
+            "student_name": s["student_name"],
+            "parent_name": s["parent_name"],
+            "class_id": s["class_id"],
+            "class_name": s["class_name"],
+            "phone": s["phone"],
+            "term_pct": term_pct,
+            "approved_exception": s["id"] in approved_ids and term_pct < 75.0,
+            "subjects": sub_rows,
+        })
+    return tickets
 
 
 def _trigger_backup():
@@ -1021,6 +1076,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "ledger": ledger,
                     "settings": settings,
                     "pdf_url": f"/api/payments/receipt/{rno}/pdf",
+                    "pdf_saved_path": pdf_path,
                     "backup": backup_info,
                 },
                 201,
@@ -1867,60 +1923,129 @@ class AppHandler(BaseHTTPRequestHandler):
             if not exam:
                 self._send_error("Exam not found.", 404)
                 return
-            term = int(exam["term"])
-            students = db.fetch_students_with_ledger(conn, "Active")
-            if sid and sid.isdigit():
-                students = [s for s in students if s["id"] == int(sid)]
-            elif cid and cid.isdigit():
-                students = [s for s in students if s["class_id"] == int(cid)]
+            exam_d = dict(exam)
+            settings = db.get_all_settings(conn)
+            tickets = _collect_eligible_hall_tickets(conn, exam_d, cid=cid, sid=sid)
+            self._send_json({
+                "exam": exam_d,
+                "settings": settings,
+                "tickets": tickets,
+                "halltickets_dir": pdf_hallticket.get_halltickets_dir(settings),
+            })
+            return
 
-            approved_ids = {
-                r["student_id"] for r in conn.execute(
-                    "SELECT student_id FROM hall_ticket_requests WHERE exam_id=? AND status='Approved'", (eid,)
-                ).fetchall()
-            }
+        if method == "POST" and path == "/api/hall-tickets/save-pdf":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            body = self._read_json()
+            eid = int(body.get("exam_id") or 0)
+            cid = body.get("class_id")
+            sid = body.get("student_id")
+            exam = conn.execute("SELECT * FROM exams WHERE id=?", (eid,)).fetchone()
+            if not exam:
+                self._send_error("Exam not found.", 404)
+                return
+            exam_d = dict(exam)
+            settings = db.get_all_settings(conn)
+            target_dir = pdf_hallticket.get_halltickets_dir(settings)
+            tickets = _collect_eligible_hall_tickets(conn, exam_d, cid=cid, sid=sid)
+            if not tickets:
+                self._send_error("No eligible students found to generate Hall Ticket PDFs.", 400)
+                return
 
-            tickets = []
-            for s in students:
-                term_due = float(s[f"term{term}_due"])
-                term_pct = float(s[f"term{term}_pct"])
-                eligible = (s.get("concession_tuition") == 1) or (term_due <= 0.009) or (term_pct >= 75.0) or (s["id"] in approved_ids)
-                if not eligible:
-                    continue
-                subjects = conn.execute(
-                    "SELECT * FROM subjects WHERE class_id=? ORDER BY sort_order, id", (s["class_id"],)
-                ).fetchall()
-                sched_map = {
-                    r["subject_id"]: dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM exam_schedules WHERE exam_id=? AND class_id=?", (eid, s["class_id"])
-                    ).fetchall()
-                }
-                sub_rows = []
-                for sub in subjects:
-                    sc = sched_map.get(sub["id"])
-                    sub_rows.append({
-                        "subject_name": sub["subject_name"],
-                        "exam_date": sc["exam_date"] if sc else "",
-                        "exam_time": sc["exam_time"] if sc else "09:30 AM - 12:30 PM",
-                    })
-                tickets.append({
-                    "unique_code": s["unique_code"],
-                    "admission_number": s.get("admission_number", ""),
-                    "student_name": s["student_name"],
-                    "parent_name": s["parent_name"],
-                    "class_name": s["class_name"],
-                    "phone": s["phone"],
-                    "term_pct": term_pct,
-                    "approved_exception": s["id"] in approved_ids and term_pct < 75.0,
-                    "subjects": sub_rows,
-                })
+            saved_files = []
+            if sid and str(sid).isdigit():
+                t = tickets[0]
+                label = f"{t['class_name']} - {exam_d['name']} - {t['unique_code']}"
+                fpath = pdf_hallticket.generate_hall_tickets_pdf([t], exam_d, settings, label, save_dir=target_dir)
+                saved_files.append({"class_name": t["class_name"], "count": 1, "path": fpath, "filename": os.path.basename(fpath)})
+            else:
+                # Group separately by class so ALL 10th Class Hall Tickets save together in
+                # "10th Class - <Exam Name>.pdf", 9th Class in "9th Class - <Exam Name>.pdf", etc.!
+                by_class: dict[str, list[dict]] = {}
+                for t in tickets:
+                    by_class.setdefault(t["class_name"], []).append(t)
+                for cname, cl_tickets in by_class.items():
+                    label = f"{cname} - {exam_d['name']}"
+                    fpath = pdf_hallticket.generate_hall_tickets_pdf(cl_tickets, exam_d, settings, label, save_dir=target_dir)
+                    saved_files.append({"class_name": cname, "count": len(cl_tickets), "path": fpath, "filename": os.path.basename(fpath)})
 
             self._send_json({
-                "exam": dict(exam),
-                "settings": db.get_all_settings(conn),
-                "tickets": tickets,
+                "ok": True,
+                "folder": target_dir,
+                "files": saved_files,
+                "total_tickets": len(tickets),
             })
+            return
+
+        if method == "GET" and path == "/api/hall-tickets/download-pdf":
+            user = self._require_auth(conn, ["editor", "admin"])
+            if not user:
+                return
+            eid = int(query.get("exam_id") or 0)
+            cid = query.get("class_id")
+            sid = query.get("student_id")
+            exam = conn.execute("SELECT * FROM exams WHERE id=?", (eid,)).fetchone()
+            if not exam:
+                self._send_error("Exam not found.", 404)
+                return
+            exam_d = dict(exam)
+            settings = db.get_all_settings(conn)
+            tickets = _collect_eligible_hall_tickets(conn, exam_d, cid=cid, sid=sid)
+            if not tickets:
+                self._send_error("No eligible students found.", 404)
+                return
+            if sid and str(sid).isdigit():
+                label = f"{tickets[0]['class_name']} - {exam_d['name']} - {tickets[0]['unique_code']}"
+            elif cid and str(cid).isdigit():
+                label = f"{tickets[0]['class_name']} - {exam_d['name']}"
+            else:
+                label = f"All Classes - {exam_d['name']}"
+            fpath = pdf_hallticket.generate_hall_tickets_pdf(tickets, exam_d, settings, label)
+            self._send_file(fpath, content_type="application/pdf", download_name=os.path.basename(fpath))
+            return
+
+        if method == "GET" and path == "/api/storage/info":
+            user = self._require_auth(conn)
+            if not user:
+                return
+            settings = db.get_all_settings(conn)
+            r_custom = (settings.get("receipts_save_dir") or "").strip()
+            h_custom = (settings.get("halltickets_save_dir") or "").strip()
+            r_dir = pdf_receipt.get_receipts_dir(settings)
+            h_dir = pdf_hallticket.get_halltickets_dir(settings)
+            r_count = len([f for f in os.listdir(r_dir) if f.lower().endswith(".pdf")]) if os.path.isdir(r_dir) else 0
+            h_count = len([f for f in os.listdir(h_dir) if f.lower().endswith(".pdf")]) if os.path.isdir(h_dir) else 0
+            self._send_json({
+                "receipts_dir": r_dir,
+                "receipts_is_custom": bool(r_custom),
+                "receipts_pdf_count": r_count,
+                "halltickets_dir": h_dir,
+                "halltickets_is_custom": bool(h_custom),
+                "halltickets_pdf_count": h_count,
+            })
+            return
+
+        if method == "POST" and path == "/api/admin/settings/test-folder":
+            user = self._require_auth(conn, ["admin"])
+            if not user:
+                return
+            body = self._read_json()
+            raw_path = (body.get("path") or "").strip()
+            if not raw_path:
+                self._send_error("Please enter a folder path first.", 400)
+                return
+            expanded = os.path.expanduser(raw_path)
+            try:
+                os.makedirs(expanded, exist_ok=True)
+                probe = os.path.join(expanded, ".sk_write_test")
+                with open(probe, "w") as f:
+                    f.write("ok")
+                os.remove(probe)
+                self._send_json({"ok": True, "resolved_path": expanded})
+            except Exception as e:
+                self._send_error(f"Cannot write to folder '{expanded}': {e}", 400)
             return
 
         if method == "POST" and path == "/api/admin/promote":
@@ -2064,7 +2189,20 @@ class AppHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             body = self._read_json()
-            allowed = ["school_name", "school_subtitle", "school_address", "school_phone", "academic_year"]
+            allowed = [
+                "school_name", "school_subtitle", "school_address",
+                "school_phone", "academic_year", "receipts_save_dir", "halltickets_save_dir",
+            ]
+            # Validate custom folders if supplied
+            for fk in ("receipts_save_dir", "halltickets_save_dir"):
+                val = (body.get(fk) or "").strip() if fk in body else ""
+                if val:
+                    exp = os.path.expanduser(val)
+                    try:
+                        os.makedirs(exp, exist_ok=True)
+                    except Exception as e:
+                        self._send_error(f"Could not create folder '{exp}': {e}", 400)
+                        return
             with db._db_lock:
                 for k in allowed:
                     if k in body and body[k] is not None:

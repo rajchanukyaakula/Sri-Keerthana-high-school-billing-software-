@@ -392,6 +392,8 @@ def _seed_if_empty(conn: sqlite3.Connection):
         "school_phone": "08519-220456 / +91 98480 12345",
         "academic_year": "2026-27",
         "active_term": "1",
+        "receipts_save_dir": "",
+        "halltickets_save_dir": "",
         "next_receipt_seq": "1",
         "last_backup_at": "",
     }
